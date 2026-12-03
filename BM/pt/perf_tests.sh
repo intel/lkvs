@@ -358,32 +358,65 @@ trace_teardown() {
 # information about the most recent branches that the processor has taken.
 # This includes information such as the source and destination addresses
 # of branch instructions
-# This function is to check the number of branch stack information lines of
-# two perf.data files
+# Verify hardware LBR samples and Intel PT packets in the same recording.
+# Repeat without LBR to check that no hardware branch stack is collected.
 lbr_test() {
-  local temp1_log="perf1.log"
-  local temp2_log="perf2.log"
+  local data="pt_lbr.data"
+  local workload="head -c 64M /dev/zero | sha256sum"
+  local mode
+  local lbr_opt
+  local samples
+  local stacks
+  local packets
+  local aux
+  local psb
+  local attrs
 
-  do_cmd "perf record -e cycles:u,intel_pt//u -b sleep 1 >& $perf_log"
-  result_check
-  sleep 1
-  sync
-  sync
-  # Command to generate a script from perf.data file
-  # and filter out the branch stack information
-  do_cmd "perf script -F +brstack > $temp1_log"
-  do_cmd "perf record -e cycles:u,intel_pt//u sleep 1 >& $perf_log"
-  result_check
-  sleep 1
-  sync
-  sync
-  do_cmd "perf script -F +brstack > $temp2_log"
-  count_1=$(awk 'END{print NR}' $temp1_log)
-  count_2=$(awk 'END{print NR}' $temp2_log)
-  [[ $count_1 -le $count_2 ]] && die "Last Branch Record is not working!!"
-  rm -f $perf_log
-  rm -f $temp1_log
-  rm -f $temp2_log
+  for mode in enabled disabled; do
+    lbr_opt=""
+    [[ $mode == enabled ]] && lbr_opt="-b"
+    test_print_trc "Record Intel PT with hardware LBR $mode"
+    do_cmd "rm -f $data $perf_log"
+    do_cmd "LC_ALL=C perf record -o $data -e cycles:u,intel_pt//u \
+      -c 100000 $lbr_opt -- bash -o pipefail -c '$workload' >& $perf_log"
+    result_check
+
+    attrs=$(LC_ALL=C perf evlist -v -i "$data") ||
+      die "Failed to read perf event attributes"
+
+    # Disable PT synthesis so these are original hardware cycles samples.
+    samples=$(set -o pipefail; LC_ALL=C perf script --no-itrace \
+      -i "$data" -F event | awk '/cycles:u([[:space:]:]|$)/ {n++} END {print n+0}') ||
+      die "Failed to read hardware cycles samples"
+    [[ $samples -gt 0 ]] || die "No hardware cycles samples with LBR $mode"
+
+    # Count non-empty raw branch stacks without saving the full dump.
+    stacks=$(set -o pipefail; LC_ALL=C perf report -D -i "$data" 2>&1 | \
+      awk '/branch stack: nr:[[:space:]]*[1-9][0-9]*/ {n++} END {print n+0}') ||
+      die "Failed to read raw hardware branch stacks"
+
+    if [[ $mode == enabled ]]; then
+      [[ $attrs == *BRANCH_STACK* ]] || die "Hardware branch stack sampling is not configured"
+      [[ $stacks -gt 0 ]] || die "No valid hardware LBR entries found"
+    else
+      [[ $attrs != *BRANCH_STACK* ]] || die "Unexpected branch stack sampling without -b"
+      [[ $stacks -eq 0 ]] || die "Unexpected hardware LBR entries without -b"
+    fi
+
+    # Check PT data in both runs; scan the entire stream without storing it.
+    packets=$(set -o pipefail; LC_ALL=C perf script -D -i "$data" 2>&1 | \
+      awk '/PERF_RECORD_AUXTRACE([[:space:]]|$)/ {a++}
+           /PSB([[:space:]]|$)/ {p++}
+           END {print a+0, p+0}') || die "Failed to read Intel PT packets"
+    read -r aux psb <<< "$packets"
+    [[ $aux -gt 0 ]] || die "No Intel PT AUXTRACE records with LBR $mode"
+    [[ $psb -gt 0 ]] || die "No Intel PT PSB packets with LBR $mode"
+
+    test_print_trc "LBR $mode: cycles samples=$samples, non-empty stacks=$stacks, AUXTRACE=$aux, PSB=$psb"
+  done
+
+  test_print_trc "Intel PT and hardware LBR coexistence PASS"
+  do_cmd "rm -f $data $perf_log"
 }
 
 # Function to check Intel PT's multiple topa entries
