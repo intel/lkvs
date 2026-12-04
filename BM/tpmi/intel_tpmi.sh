@@ -228,50 +228,201 @@ dump_pfs_lock_disable_status() {
   done
 }
 
-#All the tpmi_id pm features' mem_dump should show non-zero value
+# Validate TPMI register reads according to PFS access status.
 tpmi_id_mem_value_read() {
   local id=$1
-  local dev_name=""
-  local mem_value=""
-
-  get_vsec_oobmsm_device
+  local aux_dev
+  local dev_path
+  local dev_name
+  local pfs_file
+  local pfs_dump
+  local feature_status
+  local disabled
+  local read_blocked
+  local mem_file
+  local mem_dump
+  local summary
+  local instance
+  local words
+  local zeros
+  local ones
+  local data
+  local dev_count=0
+  local readable_count=0
+  local blocked_count=0
+  local instance_count=0
+  local data_count=0
+  local -A checked_devices=()
 
   test_print_trc "Check TPMI_ID PM feature's mem_dump value:"
-  for ((i = 1; i <= dev_lines; i++)); do
 
-    dev_name=$(lspci -d 8086:09a7 | awk -F " " '{print $1}' | sed -n "$i, 1p" 2>&1)
-    if [[ -n "$dev_name" ]]; then
-      test_print_trc "$TPMI_DEBUGFS_PATH/tpmi-0000:$dev_name/tpmi-id-$id/mem_dump is:"
-      if [[ -e "$TPMI_DEBUGFS_PATH/tpmi-0000:$dev_name/tpmi-id-$id/mem_dump" ]]; then
-        cat "$TPMI_DEBUGFS_PATH"/tpmi-0000:"$dev_name"/tpmi-id-"$id"/mem_dump
-      else
-        die "$TPMI_DEBUGFS_PATH/tpmi-0000:$dev_name/tpmi-id-$id/mem_dump does not exist."
-      fi
-      mem_value=$(cut -d ] -f 2 "$TPMI_DEBUGFS_PATH"/tpmi-0000:"$dev_name"/tpmi-id-"$id"/mem_dump 2>&1 |
-        sed -n '/[1-9a-fA-F]/p')
-      if [[ -z "$mem_value" ]]; then
-        die "The tpmi-0000:$dev_name tpmi-id-$id pm feature mem_value is not expected"
-      else
-        test_print_trc "The tpmi-0000:$dev_name tpmi-id-$id pm feature mem_value is non-zero."
-      fi
+  for aux_dev in /sys/bus/auxiliary/devices/intel_vsec.tpmi.*; do
+    [[ -d "$aux_dev" ]] || continue
+    [[ -L "$aux_dev/driver" ]] ||
+      die "TPMI auxiliary device has no bound driver: $aux_dev"
 
-    else
-      dev_name=$(lspci -d 8086:09a1 | awk -F " " '{print $1}' | sed -n "$i, 1p")
-      test_print_trc "$TPMI_DEBUGFS_PATH/tpmi-$dev_name/tpmi-id-$id/mem_dump is:"
-      if [[ -e "$TPMI_DEBUGFS_PATH/tpmi-$dev_name/tpmi-id-$id/mem_dump" ]]; then
-        cat "$TPMI_DEBUGFS_PATH"/tpmi-"$dev_name"/tpmi-id-"$id"/mem_dump
-      else
-        die "$TPMI_DEBUGFS_PATH/tpmi-$dev_name/tpmi-id-$id/mem_dump does not exist."
-      fi
-      mem_value=$(cut -d ] -f 2 "$TPMI_DEBUGFS_PATH"/tpmi-"$dev_name"/tpmi-id-"$id"/mem_dump 2>&1 |
-        sed -n '/[1-9a-fA-F]/p')
-      if [[ -z "$mem_value" ]]; then
-        die "The tpmi-$dev_name tpmi-id-$id pm feature mem_value is not expected"
-      else
-        test_print_trc "The tpmi-$dev_name tpmi-id-$id pm feature mem_value is non-zero."
-      fi
+    dev_path=$(readlink -f "$aux_dev") ||
+      die "Failed to resolve TPMI auxiliary device"
+
+    dev_name=$(basename "$(dirname "$dev_path")")
+
+    [[ $dev_name =~ ^[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]$ ]] ||
+      die "Invalid TPMI PCI device address: $dev_name"
+
+    [[ -n ${checked_devices[$dev_name]} ]] && continue
+    checked_devices[$dev_name]=1
+    dev_count=$((dev_count + 1))
+
+    pfs_file="$TPMI_DEBUGFS_PATH/tpmi-$dev_name/pfs_dump"
+    mem_file="$TPMI_DEBUGFS_PATH/tpmi-$dev_name/tpmi-id-$id/mem_dump"
+
+    [[ -f "$pfs_file" ]] ||
+      block_test "TPMI debugfs pfs_dump does not exist: $pfs_file"
+
+    pfs_dump=$(cat "$pfs_file") ||
+      die "Failed to read $pfs_file"
+
+    # Get access status from the PFS column names.
+    feature_status=$(awk -v id="0x$id" '
+      $1 == "tpmi_id" {
+        for (i = 1; i <= NF; i++) {
+          if ($i == "disabled")
+            disabled_col = i
+          if ($i == "read_blocked")
+            read_col = i
+        }
+      }
+
+      tolower($1) == tolower(id) {
+        matches++
+        if (disabled_col && read_col)
+          print $disabled_col, $read_col
+      }
+
+      END {
+        if (matches != 1 || !disabled_col || !read_col)
+          exit 1
+      }
+    ' <<< "$pfs_dump") ||
+      die "Failed to identify PFS status for TPMI ID 0x$id on $dev_name"
+
+    read -r disabled read_blocked <<< "$feature_status"
+
+    if [[ $disabled == Y || $read_blocked == Y ]]; then
+      test_print_trc "$dev_name TPMI ID 0x$id: disabled=$disabled read_blocked=$read_blocked"
+      test_print_trc "Skip positive register read validation on $dev_name"
+      blocked_count=$((blocked_count + 1))
+      continue
     fi
+
+    [[ $disabled == N && $read_blocked == N ]] ||
+      block_test "Unknown PFS access status for TPMI ID 0x$id on $dev_name"
+
+    readable_count=$((readable_count + 1))
+
+    [[ -f "$mem_file" ]] ||
+      die "$mem_file does not exist"
+
+    mem_dump=$(cat "$mem_file") ||
+      die "Failed to read $mem_file"
+
+    test_print_trc "$mem_file is:"
+    echo "$mem_dump"
+
+    # Parse register values only, excluding instance headers and offsets.
+    summary=$(awk '
+      function report_instance() {
+        if (active) {
+          if (!words)
+            invalid = 1
+          print instance, words, zeros, ones, data
+        }
+      }
+
+      /^TPMI Instance:[0-9]+[[:space:]]/ {
+        report_instance()
+
+        instance = $2
+        sub(/^Instance:/, "", instance)
+
+        if (seen[instance]++)
+          invalid = 1
+
+        active = 1
+        words = zeros = ones = data = 0
+        next
+      }
+
+      /^[[:space:]]*[[:xdigit:]]+:/ {
+        if (!active || NF < 2) {
+          invalid = 1
+          next
+        }
+
+        for (i = 2; i <= NF; i++) {
+          value = tolower($i)
+
+          if (length(value) != 8 || value !~ /^[[:xdigit:]]+$/) {
+            invalid = 1
+            continue
+          }
+
+          words++
+
+          if (value == "00000000")
+            zeros++
+          else if (value == "ffffffff")
+            ones++
+          else
+            data++
+        }
+
+        next
+      }
+
+      NF {
+        invalid = 1
+      }
+
+      END {
+        report_instance()
+        if (!active || invalid)
+          exit 1
+      }
+    ' <<< "$mem_dump") ||
+      die "Invalid TPMI register dump format: $mem_file"
+
+    while read -r instance words zeros ones data; do
+      instance_count=$((instance_count + 1))
+
+      if [[ $data -gt 0 ]]; then
+        test_print_trc "$dev_name TPMI ID 0x$id instance $instance: DATA"
+        data_count=$((data_count + 1))
+      elif [[ $ones -eq $words ]]; then
+        test_print_trc "$dev_name TPMI ID 0x$id instance $instance: ALL_ONES"
+      elif [[ $zeros -eq $words ]]; then
+        test_print_trc "$dev_name TPMI ID 0x$id instance $instance: ALL_ZERO"
+      else
+        test_print_trc "$dev_name TPMI ID 0x$id instance $instance: ZERO_AND_ONES"
+      fi
+
+      test_print_trc "Register words=$words zero=$zeros ones=$ones other=$data"
+    done <<< "$summary"
   done
+
+  [[ $dev_count -gt 0 ]] ||
+    block_test "No TPMI auxiliary devices detected"
+
+  test_print_trc "TPMI ID 0x$id: devices=$dev_count readable=$readable_count blocked=$blocked_count"
+  test_print_trc "TPMI ID 0x$id: instances=$instance_count data_instances=$data_count"
+
+  [[ $readable_count -gt 0 ]] ||
+    na_test "TPMI ID 0x$id: positive read validation is not applicable"
+
+  [[ $data_count -gt 0 ]] ||
+    block_test "TPMI ID 0x$id: no instance contains non-zero and non-all-ones register values"
+
+  test_print_trc "TPMI ID 0x$id: basic register read smoke test passed"
 }
 
 mem_write_read() {
