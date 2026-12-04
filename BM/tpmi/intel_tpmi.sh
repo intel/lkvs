@@ -202,6 +202,7 @@ tpmi_driver_lifecycle() {
   fi
 
   # Recovery is complete.
+  # shellcheck disable=SC2034 # Used by exec_teardown() in common.sh.
   teardown_handler=""
 
   test_print_trc "TPMI driver lifecycle validation passed"
@@ -338,7 +339,6 @@ dump_pfs_pm_feature_list() {
 }
 
 dump_pfs_lock_disable_status() {
-  local line_num=""
   local dev_name=""
   local disabled_status=""
 
