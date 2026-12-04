@@ -31,20 +31,180 @@ get_vsec_oobmsm_device() {
   [[ "$dev_lines" -ne 0 ]] || block_test "Did not detect tpmi pci device."
 }
 
-unload_module() {
-  # $1 is the driver module name
-  local module_name=$1
-  is_kmodule_builtin "$module_name" && skip_test
-  load_unload_module.sh -c -d "$module_name" &&
-    do_cmd "load_unload_module.sh -u -d $module_name"
+# Restore modules that were loaded before the lifecycle test.
+restore_tpmi_modules() {
+  local module_name
+  local index
+  local ret=0
+
+  test_print_trc "Restore original TPMI module state"
+
+  # Restore modules in reverse removal order.
+  for ((index = ${#tpmi_loaded_modules[@]} - 1; index >= 0; index--)); do
+    module_name=${tpmi_loaded_modules[$index]}
+
+    if [[ ! -d "/sys/module/$module_name" ]]; then
+      test_print_trc "Restore module $module_name"
+
+      if ! modprobe "$module_name"; then
+        test_print_err "Failed to restore module $module_name"
+        ret=1
+      fi
+    fi
+
+    if [[ ! -d "/sys/module/$module_name" ]]; then
+      test_print_err "Module $module_name is not restored"
+      ret=1
+    fi
+  done
+
+  return "$ret"
 }
 
-load_module() {
-  # $1 is the driver module name
-  local module_name=$1
-  is_kmodule_builtin "$module_name" && skip_test
-  do_cmd "load_unload_module.sh -l -d $module_name" &&
-    load_unload_module.sh -c -d "$module_name"
+# Validate TPMI driver removal and recovery.
+tpmi_driver_lifecycle() {
+  local module_name
+  local debugfs_dir
+  local vsec_refcnt
+  local pmt_loaded=0
+  local -a tpmi_loaded_modules=()
+  local -a tpmi_debugfs_dirs=()
+  local -a tpmi_modules=(
+    intel_rapl_tpmi
+    isst_tpmi
+    isst_tpmi_core
+    intel_uncore_frequency_tpmi
+    intel_vsec_tpmi
+  )
+
+  test_print_trc "Validate TPMI driver lifecycle"
+
+  # Check prerequisites before changing module state.
+  is_kmodule_builtin intel_vsec_tpmi &&
+    na_test "intel_vsec_tpmi is built into the kernel"
+
+  [[ -d /sys/module/intel_vsec_tpmi ]] ||
+    block_test "intel_vsec_tpmi is not loaded"
+
+  [[ -d /sys/module/intel_vsec ]] ||
+    block_test "intel_vsec is not present"
+
+  # Record optional modules that are currently loaded.
+  for module_name in "${tpmi_modules[@]}"; do
+    if is_kmodule_builtin "$module_name"; then
+      na_test "$module_name is built into the kernel"
+    fi
+
+    if [[ -d "/sys/module/$module_name" ]]; then
+      tpmi_loaded_modules+=("$module_name")
+      test_print_trc "Initially loaded: $module_name"
+    else
+      test_print_trc "Initially not loaded: $module_name"
+    fi
+  done
+
+  # Record the shared parent module for recovery.
+  tpmi_loaded_modules+=(intel_vsec)
+
+  # Record the original PMT module state.
+  if [[ -d /sys/module/pmt_telemetry ]]; then
+    pmt_loaded=1
+    test_print_trc "Preserve loaded pmt_telemetry module"
+  fi
+
+  # Record the original TPMI debugfs instances.
+  for debugfs_dir in "$TPMI_DEBUGFS_PATH"/tpmi-*; do
+    [[ -d "$debugfs_dir" ]] || continue
+
+    [[ -f "$debugfs_dir/pfs_dump" ]] ||
+      block_test "PFS dump does not exist: $debugfs_dir"
+
+    tpmi_debugfs_dirs+=("$debugfs_dir")
+    test_print_trc "Initially present: $debugfs_dir"
+  done
+
+  [[ ${#tpmi_debugfs_dirs[@]} -gt 0 ]] ||
+    block_test "No TPMI debugfs instances detected"
+
+  # Register recovery before removing any module.
+  teardown_handler="restore_tpmi_modules"
+
+  # Remove only the explicitly selected TPMI modules.
+  for module_name in "${tpmi_modules[@]}"; do
+    [[ -d "/sys/module/$module_name" ]] || continue
+
+    test_print_trc "Remove TPMI module $module_name"
+    do_cmd "rmmod $module_name"
+
+    [[ ! -d "/sys/module/$module_name" ]] ||
+      die "Module $module_name is still loaded"
+  done
+
+  # Verify that TPMI interfaces disappear after driver removal.
+  [[ ! -d "$TPMI_DRIVER_PATH":intel_vsec_tpmi ]] ||
+    die "TPMI driver sysfs interface still exists"
+
+  for debugfs_dir in "$TPMI_DEBUGFS_PATH"/tpmi-*; do
+    [[ ! -d "$debugfs_dir" ]] ||
+      die "TPMI debugfs still exists: $debugfs_dir"
+  done
+
+  test_print_trc "TPMI sysfs and debugfs removal validated"
+
+  # Remove the shared parent only when it is safe to do so.
+  if is_kmodule_builtin intel_vsec; then
+    test_print_trc "Preserve built-in intel_vsec module"
+  else
+    vsec_refcnt=$(cat /sys/module/intel_vsec/refcnt) ||
+      die "Failed to read intel_vsec reference count"
+
+    if [[ $vsec_refcnt -eq 0 && $pmt_loaded -eq 0 ]]; then
+      test_print_trc "Remove unused intel_vsec module"
+      do_cmd "rmmod intel_vsec"
+
+      [[ ! -d /sys/module/intel_vsec ]] ||
+        die "intel_vsec is still loaded"
+    else
+      test_print_trc "Preserve shared intel_vsec: refcount=$vsec_refcnt"
+    fi
+  fi
+
+  # Ensure TPMI removal does not remove PMT.
+  if [[ $pmt_loaded -eq 1 ]]; then
+    [[ -d /sys/module/pmt_telemetry ]] ||
+      die "pmt_telemetry was unexpectedly removed"
+
+    [[ -d /sys/module/intel_vsec ]] ||
+      die "Shared intel_vsec was unexpectedly removed"
+
+    test_print_trc "PMT module preserved during TPMI removal"
+  fi
+
+  # Restore the initial module state.
+  restore_tpmi_modules ||
+    die "Failed to restore original TPMI module state"
+
+  # Verify recovery of the TPMI driver interface.
+  [[ -d "$TPMI_DRIVER_PATH":intel_vsec_tpmi ]] ||
+    die "TPMI driver sysfs interface is not restored"
+
+  # Verify recovery of all original debugfs instances.
+  for debugfs_dir in "${tpmi_debugfs_dirs[@]}"; do
+    [[ -d "$debugfs_dir" && -f "$debugfs_dir/pfs_dump" ]] ||
+      die "TPMI debugfs is not restored: $debugfs_dir"
+
+    test_print_trc "Restored TPMI debugfs: $debugfs_dir"
+  done
+
+  if [[ $pmt_loaded -eq 1 ]]; then
+    [[ -d /sys/module/pmt_telemetry ]] ||
+      die "pmt_telemetry is not preserved"
+  fi
+
+  # Recovery is complete.
+  teardown_handler=""
+
+  test_print_trc "TPMI driver lifecycle validation passed"
 }
 
 tpmi_driver_interface() {
@@ -495,20 +655,7 @@ dmesg_check() {
 intel_tpmi_test() {
   case $TEST_SCENARIO in
   tpmi_remove_all_drivers)
-    unload_module intel_rapl_tpmi
-    unload_module isst_tpmi
-    unload_module isst_tpmi_core
-    unload_module isst_if_mmio
-    unload_module intel_uncore_frequency_tpmi
-    unload_module intel_vsec_tpmi
-    unload_module intel_vsec
-    load_module intel_vsec
-    load_module intel_vsec_tpmi
-    load_module intel_rapl_tpmi
-    load_module isst_if_mmio
-    load_module isst_tpmi_core
-    load_module isst_tpmi
-    load_module intel_uncore_frequency_tpmi
+    tpmi_driver_lifecycle
     ;;
   tpmi_sysfs)
     tpmi_driver_interface
