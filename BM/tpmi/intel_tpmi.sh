@@ -106,45 +106,75 @@ tpmi_debugfs_interface() {
 # PFS: PM Feature Structure
 dump_pfs_pm_feature_list() {
   local expected_tpmi_id="0x80 0x00 0x01 0x02 0x03 0x04 0x05 0x0a 0x06 0x0c 0x0d 0x81 0xfd 0xfe 0xff"
-  local test_tpmi_id=""
-  local line_num=""
-  local dev_name=""
-  local pfs_item=""
-
-  get_vsec_oobmsm_device
+  local aux_dev
+  local dev_path
+  local dev_name
+  local pfs_file
+  local pfs_dump
+  local actual_ids
+  local duplicate_ids
+  local tpmi_id
+  local dev_count=0
+  local -A checked_devices=()
 
   test_print_trc "Dump PM Feature Structure:"
-  for ((i = 1; i <= dev_lines; i++)); do
-    dev_name=$(lspci -d 8086:09a7 | awk -F " " '{print $1}' | sed -n "$i, 1p")
-    [[ -e "$TPMI_DEBUGFS_PATH"/tpmi-0000:"$dev_name"/pfs_dump ]] ||
-      block_test "tpmi debugfs pfs_dump does not exist."
-    test_print_trc "The $TPMI_DEBUGFS_PATH/tpmi-0000:$dev_name/pfs_dump is:"
-    cat "$TPMI_DEBUGFS_PATH"/tpmi-0000:"$dev_name"/pfs_dump 2>&1
-  done
 
-  test_print_trc "Check if all the PFS TPMI_ID are expected:"
-  # Calculate the tpmi debugfs device lines num
-  for ((i = 1; i <= dev_lines; i++)); do
-    dev_name=$(lspci -d 8086:09a7 | awk -F " " '{print $1}' | sed -n "$i, 1p")
+  for aux_dev in /sys/bus/auxiliary/devices/intel_vsec.tpmi.*; do
+    [[ -d "$aux_dev" ]] || continue
+    [[ -L "$aux_dev/driver" ]] || die "TPMI auxiliary device has no bound driver: $aux_dev"
 
-    # Calculate the TPMI_ID lines num
-    line_num=$(awk 'END { print NR}' "$TPMI_DEBUGFS_PATH"/tpmi-0000:"$dev_name"/pfs_dump 2>&1)
-    # Calculate if the pfs_dump shows the duplicated features
-    pfs_item=$(uniq -c "$TPMI_DEBUGFS_PATH"/tpmi-0000:"$dev_name"/pfs_dump | wc -l 2>&1)
-    [[ $pfs_item -eq 17 ]] || die "$TPMI_DEBUGFS_PATH/tpmi-0000:$dev_name/pfs_dump \
-shows feature list is not align with spec."
+    dev_path=$(readlink -f "$aux_dev") ||
+      die "Failed to resolve TPMI auxiliary device"
 
-    # Check each TPMI_ID in PFS dump
-    for ((j = 3; j <= line_num; j++)); do
-      test_tpmi_id=$(awk '{print $1}' "$TPMI_DEBUGFS_PATH"/tpmi-0000:"$dev_name"/pfs_dump 2>&1 |
-        sed -n "$j, 1p")
-      if [[ $expected_tpmi_id =~ $test_tpmi_id ]]; then
-        test_print_trc "PFS TPMI_ID $test_tpmi_id in tpmi-0000:$dev_name is detected."
-      else
-        die "PFS TPMI_ID $test_tpmi_id in tpmi-0000:$dev_name is not detected."
-      fi
+    dev_name=$(basename "$(dirname "$dev_path")")
+
+    [[ $dev_name =~ ^[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]$ ]] ||
+      die "Invalid TPMI PCI device address: $dev_name"
+
+    [[ -n ${checked_devices[$dev_name]} ]] && continue
+    checked_devices[$dev_name]=1
+
+    pfs_file="$TPMI_DEBUGFS_PATH/tpmi-$dev_name/pfs_dump"
+
+    [[ -f "$pfs_file" ]] ||
+      block_test "TPMI debugfs pfs_dump does not exist: $pfs_file"
+
+    pfs_dump=$(cat "$pfs_file") ||
+      die "Failed to read $pfs_file"
+
+    test_print_trc "The $pfs_file is:"
+    echo "$pfs_dump"
+
+    actual_ids=$(awk '
+      $1 ~ /^0x[[:xdigit:]][[:xdigit:]]$/ {
+        print tolower($1)
+      }
+    ' <<< "$pfs_dump")
+
+    [[ -n "$actual_ids" ]] ||
+      die "No TPMI feature IDs detected in $pfs_file"
+
+    duplicate_ids=$(sort <<< "$actual_ids" | uniq -d)
+
+    [[ -z "$duplicate_ids" ]] ||
+      die "Duplicate TPMI feature IDs in $pfs_file: $duplicate_ids"
+
+    for tpmi_id in $expected_tpmi_id; do
+      grep -Fxq "$tpmi_id" <<< "$actual_ids" ||
+        die "Expected TPMI feature ID $tpmi_id is missing on $dev_name"
+
+      test_print_trc "PFS TPMI_ID $tpmi_id in tpmi-$dev_name is detected."
     done
+
+    test_print_trc "TPMI device $dev_name: $(wc -l <<< "$actual_ids") feature IDs detected"
+
+    dev_count=$((dev_count + 1))
   done
+
+  [[ $dev_count -gt 0 ]] ||
+    block_test "No TPMI auxiliary devices detected"
+
+  test_print_trc "PFS feature enumeration validated on $dev_count TPMI devices"
 }
 
 dump_pfs_lock_disable_status() {
