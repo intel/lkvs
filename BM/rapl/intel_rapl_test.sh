@@ -895,33 +895,148 @@ rapl_power_check() {
   fi
 }
 
-# Function to check any error after power limit change and rapl control enable
-enable_rapl_control() {
-  domain_num=$(ls /sys/class/powercap/ | grep -c intel-rapl:)
-  [[ -n "$domain_num" ]] || block_test "intel-rapl sysfs is not available."
+# Exercise a powercap constraint and restore the original zone state on exit.
+# The enabled attribute controls the zone, not an individual constraint.
+rapl_control_check_zone() (
+  local path=$1 pl_id=$2 toggle=$3
+  local limit="$path/constraint_${pl_id}_power_limit_uw"
+  local maximum="$path/constraint_${pl_id}_max_power_uw"
+  local original max enabled target actual tolerance attr value id
+  local restore_failed=0
+  local -A saved=()
 
-  for ((i = 1; i <= domain_num; i++)); do
-    domain_name=$(ls /sys/class/powercap/ | grep intel-rapl: | sed -n "$i,1p")
-    # Change each domain's power limit setting then enable the RAPL control
+  original=$(cat "$limit") || block_test "Cannot read $limit"
+  max=$(cat "$maximum") || block_test "Cannot read $maximum"
+  enabled=$(cat "$path/enabled") || block_test "Cannot read $path/enabled"
+  [[ $original =~ ^[0-9]+$ && $max =~ ^[0-9]+$ &&
+     $enabled =~ ^[01]$ && $max -gt 0 ]] ||
+    block_test "Invalid control prerequisites for $path constraint $pl_id"
+  # Do not modify a limit that may not be restorable through powercap.
+  [[ $original -le $max ]] ||
+    block_test "Original limit $original exceeds maximum $max for $path constraint $pl_id"
 
-    default_power_limit=$(cat /sys/class/powercap/"$domain_name"/constraint_0_max_power_uw)
-    if [[ "$default_power_limit" -eq 0 ]]; then
-      continue
-    else
-      test_power_limit=$(("$default_power_limit" - 2000000))
-      test_print_trc "Test power limit is: $test_power_limit uw"
-    fi
-    do_cmd "echo $test_power_limit > /sys/class/powercap/$domain_name/constraint_0_power_limit_uw"
-    do_cmd "echo 1 > /sys/class/powercap/$domain_name/enabled"
-    enabled_knob=$(cat /sys/class/powercap/"$domain_name"/enabled)
-    # Recover the default constraint_0_power_limit_uw setting
-    do_cmd "echo $default_power_limit > /sys/class/powercap/$domain_name/constraint_0_power_limit_uw"
-    if [[ "$enabled_knob" -eq 1 ]]; then
-      test_print_trc "Enabling RAPL control for $domain_name is PASS after power limit change."
-    else
-      die "Enabling RAPL control for $domain_name is Fail after power limit change"
-    fi
+  # Snapshot actual values, not maximum limits. PL4 has no time window.
+  for id in 0 1 2; do
+    for attr in power_limit_uw time_window_us; do
+      attr="$path/constraint_${id}_${attr}"
+      [[ -f $attr ]] || continue
+      if value=$(cat "$attr" 2>/dev/null); then
+        [[ $value =~ ^[0-9]+$ ]] || die "Invalid value from $attr"
+        saved["$attr"]=$value
+      elif [[ $attr == *_power_limit_uw ]]; then
+        block_test "Cannot snapshot $attr"
+      fi
+    done
   done
+
+  # Prefer a small reduction; a zero initial value requires an increase.
+  if [[ $original -gt 0 ]]; then
+    target=$((original - (original + 9) / 10))
+  else
+    target=$((max / 10))
+  fi
+  [[ $target -gt 0 && $target -le $max && $target -ne $original ]] ||
+    block_test "No distinct positive test limit for $path constraint $pl_id"
+
+  restore_control_state() {
+    local status=$? file current
+    trap - EXIT INT TERM
+    # Restore disabled zones before restoring their possibly zero limits.
+    if [[ $enabled == 0 && $(cat "$path/enabled") != 0 ]]; then
+      echo 0 > "$path/enabled" || restore_failed=1
+    fi
+    for file in "${!saved[@]}"; do
+      current=$(cat "$file") || { restore_failed=1; continue; }
+      [[ $current == "${saved[$file]}" ]] && continue
+      # Never attempt an out-of-range restoration of another constraint.
+      if [[ $file == *_power_limit_uw ]]; then
+        value=$(cat "${file%_power_limit_uw}_max_power_uw") || {
+          restore_failed=1; continue;
+        }
+        if [[ ! $value =~ ^[0-9]+$ || ${saved[$file]} -gt $value ]]; then
+          test_print_trc "Cannot safely restore $file to ${saved[$file]} (max=$value)"
+          restore_failed=1
+          continue
+        fi
+      fi
+      echo "${saved[$file]}" > "$file" || restore_failed=1
+    done
+    if [[ $(cat "$path/enabled") != "$enabled" ]]; then
+      echo "$enabled" > "$path/enabled" || restore_failed=1
+    fi
+    for file in "${!saved[@]}"; do
+      [[ $(cat "$file") == "${saved[$file]}" ]] || restore_failed=1
+    done
+    [[ $(cat "$path/enabled") == "$enabled" ]] || restore_failed=1
+    [[ $restore_failed -eq 0 ]] || die "Failed to restore RAPL state for $path"
+    test_print_trc "Restored RAPL state: $path constraint $pl_id=$original uW enabled=$enabled"
+    exit "$status"
+  }
+  trap restore_control_state EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  # Check that the original limit can be written before changing it.
+  echo "$original" > "$limit" || block_test "Cannot write original limit for $path"
+  [[ $(cat "$limit") == "$original" ]] || die "Original limit readback changed for $path"
+  echo "$target" > "$limit" || die "Failed to write test limit for $path"
+  actual=$(cat "$limit") || die "Cannot read test limit for $path"
+  # Allow a bounded absolute tolerance for low-power limit quantization.
+  # 125 mW covers the observed legacy RAPL power step; it is not a universal unit.
+  tolerance=$((target / 100))
+  [[ $tolerance -ge 125000 ]] || tolerance=125000
+  [[ $actual =~ ^[0-9]+$ && $actual -gt 0 && $actual -le $max &&
+     $actual -ne $original &&
+     $actual -ge $((target - tolerance)) && $actual -le $((target + tolerance)) ]] ||
+    die "Limit readback mismatch: requested=$target actual=$actual for $path"
+  test_print_trc "Constraint $pl_id write/readback: $path requested=$target actual=$actual uW; tolerance=$tolerance uW"
+
+  echo 1 > "$path/enabled" || die "Cannot enable RAPL control for $path"
+  [[ $(cat "$path/enabled") == 1 ]] || die "RAPL enable readback failed for $path"
+  [[ $(cat "$limit") == "$actual" ]] || die "Limit changed after enabling $path"
+
+  if [[ $toggle == 1 ]]; then
+    # Restore the selected limit before disabling zone control, as in the
+    # original test. A platform may restrict disabling; do not report PASS.
+    echo "$original" > "$limit" || die "Cannot restore selected limit for $path"
+    [[ $(cat "$limit") == "$original" ]] || die "Selected limit restoration mismatch for $path"
+    echo 0 > "$path/enabled" || block_test "RAPL disable write rejected for $path"
+    [[ $(cat "$path/enabled") == 0 ]] ||
+      block_test "RAPL disable not observable through powercap for $path"
+    echo 1 > "$path/enabled" || die "Cannot re-enable RAPL control for $path"
+    [[ $(cat "$path/enabled") == 1 ]] || die "RAPL re-enable readback failed for $path"
+  fi
+
+  # Check all other limits and time windows for unexpected side effects.
+  for attr in "${!saved[@]}"; do
+    value=${saved[$attr]}
+    [[ $attr == "$limit" && $toggle == 0 ]] && value=$actual
+    [[ $(cat "$attr") == "$value" ]] || die "Unexpected change to $attr"
+  done
+  test_print_trc "RAPL control validation PASS for $path constraint $pl_id"
+)
+
+# Test every zone exposing the requested constraint; unsupported domains are
+# skipped, but a blocked supported domain prevents an overall PASS.
+rapl_control_check() {
+  local pl_id=$1 toggle=$2 path rc passed=0 blocked=0
+  for path in "$RAPL_SYSFS_PATH"/intel-rapl:*; do
+    [[ -d $path && -f $path/constraint_${pl_id}_power_limit_uw ]] || continue
+    rapl_control_check_zone "$path" "$pl_id" "$toggle"
+    rc=$?
+    case $rc in
+    0) passed=$((passed + 1)) ;;
+    2) blocked=$((blocked + 1)) ;;
+    *) exit "$rc" ;;
+    esac
+  done
+  [[ $blocked -eq 0 ]] || block_test "$blocked RAPL zone(s) blocked; $passed passed"
+  [[ $passed -gt 0 ]] || block_test "No RAPL zone exposes constraint $pl_id"
+}
+
+# Check that a power limit change does not prevent enabling RAPL control.
+enable_rapl_control() {
+  rapl_control_check 0 0
 }
 
 # Function to compare supported domain names among sysfs, perf and turbostat tool
@@ -1304,138 +1419,10 @@ beyond 20% of sysfs energy joules gap: $energy_delta_j"
   done
 }
 
-# Function to verify if 0x601 (PL4) will change after RAPL control enable and disable
-# Also PL1/PL2 power limit value change will not impact PL4
-# Meanwhile judge if RAPL control disable expected or not
-# PL1 is mapping constraint_0 (long term)
-# PL2 is mapping constraint_1 (short term)
-# PL4 is mapping constraint_2 (peak power)
-# Linux does not support PL3
+# Validate constraint writes and zone control without legacy MSR accesses.
+# PL1/PL2/PL4 map to constraint 0/1/2 on the existing RAPL interface.
 rapl_control_enable_disable_pl() {
-  local pl_id=$1
-
-  domain_num=$(ls /sys/class/powercap/ | grep -c intel-rapl:)
-  [[ -n "$domain_num" ]] || block_test "intel-rapl sysfs is not available."
-
-  for ((i = 1; i <= domain_num; i++)); do
-    domain_name=$(ls /sys/class/powercap/ | grep intel-rapl: | sed -n "$i,1p")
-    test_print_trc "------Testing domain name: $domain_name------"
-
-    # Read default PL4, PL1, PL2 value
-    pl4_default=$(rdmsr 0x601)
-    [[ -n "$pl4_default" ]] && test_print_trc "PL4 value before RAPL Control enable and disable: $pl4_default"
-
-    pl1_default=$(cat /sys/class/powercap/"$domain_name"/constraint_0_max_power_uw)
-    [[ -n "$pl1_default" ]] && test_print_trc "PL1 value before RAPL Control enable and disable: $pl1_default"
-
-    pl2_default=$(cat /sys/class/powercap/"$domain_name"/constraint_1_max_power_uw)
-    [[ -n "$pl2_default" ]] && test_print_trc "PL2 value before RAPL Control enable and disable: $pl2_default"
-
-    # Enable RAPL control
-    do_cmd "echo 1 > /sys/class/powercap/$domain_name/enabled"
-    enabled_knob=$(cat /sys/class/powercap/"$domain_name"/enabled)
-    if [[ "$enabled_knob" -eq 1 ]]; then
-      test_print_trc "Enabling RAPL control for $domain_name is PASS"
-    else
-      die "Enabling RAPL control for $domain_name is Fail"
-    fi
-
-    # Change each domain's $pl_id power limit setting then enable the RAPL control
-    default_power_limit=$(cat /sys/class/powercap/"$domain_name"/constraint_"$pl_id"_max_power_uw)
-    [[ -n "$default_power_limit" ]] && test_print_trc "Domain $domain_name's constraint_'$pl_id'_max_power_uw \
-default value is: $default_power_limit"
-    # Use package PL1 to judge SUT is client or Server
-    # Usually the largest PL1 for Client Desktop is 125 Watts, Client mobile PL1 will be 9/15/45/65 Watts etc.
-    pl1_edge=$(cat /sys/class/powercap/intel-rapl/intel-rapl:0/constraint_0_max_power_uw)
-    [[ -n "$pl1_edge" ]] || block_test "Package PL1 power value is not available."
-    if [[ $pl1_edge -le 125000000 ]]; then
-      test_print_trc "The SUT should be client:"
-      if [[ "$default_power_limit" -eq 0 ]]; then
-        test_power_limit=$(("$default_power_limit" + 10000000))
-        test_print_trc "Test power limit is: $test_power_limit uw"
-      else
-        test_power_limit=$(("$default_power_limit" - 5000000))
-        [[ $test_power_limit -lt 0 ]] && test_power_limit=0
-        test_print_trc "Test power limit is: $test_power_limit uw"
-      fi
-    else
-      test_print_trc "The SUT should be server:"
-      if [[ "$default_power_limit" -eq 0 ]]; then
-        test_power_limit=$(("$default_power_limit" + 100000000))
-        test_print_trc "Test power limit is: $test_power_limit uw"
-      else
-        test_power_limit=$(("$default_power_limit" - 100000000))
-        [[ $test_power_limit -lt 0 ]] && test_power_limit=0
-        test_print_trc "Test power limit is: $test_power_limit uw"
-      fi
-    fi
-    [[ -d /sys/class/powercap/"$domain_name"/constraint_"$pl_id"_power_limit_uw ]] &&
-      echo "$test_power_limit" >/sys/class/powercap/"$domain_name"/constraint_"$pl_id"_power_limit_uw
-
-    # Recover the default constraint_$pl_id_power_limit_uw setting
-    [[ -d /sys/class/powercap/"$domain_name"/constraint_"$pl_id"_power_limit_uw ]] &&
-      echo "$default_power_limit" >/sys/class/powercap/"$domain_name"/constraint_"$pl_id"_power_limit_uw
-
-    # Disable RAPL control
-    do_cmd "echo 0 > /sys/class/powercap/$domain_name/enabled"
-    disabled_knob=$(cat /sys/class/powercap/"$domain_name"/enabled)
-
-    # Get Enable power limit value by reading 0x610 bit 15
-    enable_power_limit=$(rdmsr 0x610 -f 15:15)
-    test_print_trc "Enable RAPL Limit shows: $enable_power_limit"
-
-    # Check if RAPL control disable works as expected
-    if [[ $disabled_knob -eq 0 ]]; then
-      test_print_trc "RAPL Control is not expected to be set to 0."
-    elif [[ $enable_power_limit -eq 0 ]]; then
-      die "System allows to disable PL, while writing RAPL control disable fail."
-    else
-      # Trying to manually write 0x610 bit 15 to 0
-      # If it can't be set then you are OK as system is not allowing to disable PL1.
-      # But wrmsr can write bit 15 to 0 and enabled is still 1, then this is a bug
-      change_bit15=$(wrmsr 0x610 $(($(rdmsr -d 0x610) & ~(1 << 15))))
-      test_print_trc "Verify if 0x610 bit 15 can be set to 0: $change_bit15"
-      read_bit15=$(rdmsr 0x610 -f 15:15)
-      if [[ $read_bit15 -eq 0 ]]; then
-        die "0x610 bit 15 can change to 0, while RAPL control disable still 1."
-      else
-        test_print_trc "0x610 bit 15 cannot change to 0, so RAPL control enable shows 1 is expected."
-      fi
-    fi
-
-    # Check if PL4 value changed after RAPL control enable and disable
-    pl4_test=$(rdmsr 0x601)
-    test_print_trc "PL4 value after RAPL Control enable and disable: $pl4_test"
-    if [[ "$pl4_test" == "$pl4_default" ]]; then
-      test_print_trc "PL4 shows the same value as default after RAPL Control enable and disable"
-    else
-      die "PL4 value changed after RAPL Control enable and disable: $pl4_test"
-    fi
-
-    # Check if PL1 value changed after RAPL control enable and disable
-    pl1_recovered=$(cat /sys/class/powercap/"$domain_name"/constraint_0_max_power_uw)
-    if [[ -z "$pl1_default" ]]; then
-      test_print_trc "constraint_0_max_power_uw is not available for $domain_name"
-    elif [[ "$pl1_recovered" == "$pl1_default" ]]; then
-      test_print_trc "PL1 shows the same value as default after RAPL Control enable and disable"
-    else
-      die "PL1 value changed after RAPL Control enable and disable: $pl1_recovered"
-    fi
-
-    # Check if PL2 value changed after RAPL control enable and disable
-    pl2_recovered=$(cat /sys/class/powercap/"$domain_name"/constraint_1_max_power_uw)
-    if [[ -z "$pl2_default" ]]; then
-      test_print_trc "constraint_1_max_power_uw is not available for $domain_name"
-    elif [[ "$pl2_recovered" == "$pl2_default" ]]; then
-      test_print_trc "PL2 shows the same value as default after RAPL Control enable and disable"
-    else
-      die "PL2 value changed after RAPL Control enable and disable: $pl2_recovered"
-    fi
-
-    # Re-enable RAPL control
-    do_cmd "echo 1 > /sys/class/powercap/$domain_name/enabled"
-
-  done
+  rapl_control_check "$1" 1
 }
 
 # Function to change 0x601 (PL4) value and RAPL control enable and disable
