@@ -448,6 +448,8 @@ rapl_check_power_limit() (
   target=$((original * pl / 100))
   [[ $target -gt 0 && $target -lt $original ]] || die "Invalid PL1 target"
 
+  # Invoked indirectly by the EXIT trap.
+  # shellcheck disable=SC2317
   restore_power_limit() {
     local status=$? i
     trap - EXIT INT TERM
@@ -507,9 +509,10 @@ rapl_check_power_limit() (
   setsid stress -c "$(nproc)" -t 60 > /dev/null 2>&1 &
   workload_pid=$!
   sleep 2
-  kill -0 "$workload_pid" 2>/dev/null &&
-    [[ $(ps -o pgid= -p "$workload_pid" | tr -d '[:space:]') == "$workload_pid" ]] ||
+  if ! kill -0 "$workload_pid" 2>/dev/null ||
+     [[ $(ps -o pgid= -p "$workload_pid" | tr -d '[:space:]') != "$workload_pid" ]]; then
     die "CPU workload did not start in a private process group"
+  fi
   baseline=$(measure_domain_power_uw "$path") || die "Cannot measure baseline power"
   test_print_trc "Baseline workload power=$baseline uW"
 
@@ -629,11 +632,11 @@ build_cpu_topology() {
     CPU_TOPOLOGY+=([$i]="")
   done
 
-  for topo in $(grep . $CPU_SYSFS/cpu*/topology/physical_package_id); do
+  while IFS= read -r topo; do
     pkg=$(echo "$topo" | cut -d":" -f2)
     cpu=$(echo "$topo" | cut -d"/" -f6)
     CPU_TOPOLOGY[$pkg]+="${cpu:3} "
-  done
+  done < <(grep -H . "$CPU_SYSFS"/cpu*/topology/physical_package_id)
 
   for pkg in "${!CPU_TOPOLOGY[@]}"; do
     test_print_trc "Package $pkg has CPUs: ${CPU_TOPOLOGY[$pkg]}"
@@ -938,6 +941,8 @@ rapl_control_check_zone() (
   [[ $target -gt 0 && $target -le $max && $target -ne $original ]] ||
     block_test "No distinct positive test limit for $path constraint $pl_id"
 
+  # Invoked indirectly by the EXIT trap.
+  # shellcheck disable=SC2317
   restore_control_state() {
     local status=$? file current
     trap - EXIT INT TERM
