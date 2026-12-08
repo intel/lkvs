@@ -391,45 +391,177 @@ enable_power_limit() {
   do_cmd "echo \"$state\" > \"$DOMAIN_PATH/enabled\""
 }
 
-power_limit_unlock_check() {
-  # domain name should be PKG or PP0
-  declare -u domain=$1
-  local power_limit_unlock=""
+# Measure average domain power (uW) using the powercap energy counter.
+# Use elapsed monotonic time and account for one counter wrap.
+measure_domain_power_uw() {
+  local path=$1
+  local before after start end range
 
-  do_cmd "turbostat --debug -o ts.log sleep 2"
-  test_print_trc "Turbostat log to check power limit unlock status:"
-  cat ts.log
-  power_limit_unlock=$(grep UNlocked ts.log |
-    grep MSR_"$domain"_POWER_LIMIT)
-  test_print_trc "RAPL test domain name: MSR_${domain}_POWER_LIMIT"
-  if [[ -n $power_limit_unlock ]]; then
-    test_print_trc "RAPL $domain Power limit is unlocked"
-  else
-    block_test "RAPL $domain Power limit is locked by BIOS, block this case."
-  fi
-  return 0
+  range=$(cat "$path/max_energy_range_uj") || return 1
+  read -r start _ < /proc/uptime || return 1
+  before=$(cat "$path/energy_uj") || return 1
+  sleep 5
+  after=$(cat "$path/energy_uj") || return 1
+  read -r end _ < /proc/uptime || return 1
+
+  awk -v b="$before" -v a="$after" -v r="$range" \
+    -v s="$start" -v e="$end" 'BEGIN {
+      if (b !~ /^[0-9]+$/ || a !~ /^[0-9]+$/ ||
+          r !~ /^[0-9]+$/ || r <= 0 || e <= s) exit 1
+      d = a - b
+      if (d < 0) d += r
+      if (d <= 0) exit 1
+      printf "%.0f\n", d / (e - s)
+    }'
 }
 
-# Enable power limit from sysfs
-# Inputs:
-#      $1: Select CPU package
-#      $2: Select Domain
-#      $3: Select Power Limit
-#      $4: Select Time Windows
-set_power_limit() {
-  local pkg=$1
-  local domain=$2
-  local limit=$3
-  local time_win=$4
+# Check for live members of a private workload process group.
+workload_group_alive() {
+  local processes
+  processes=$(ps -eo pgid=,stat=) || return 0
+  awk -v group="$1" '$1 == group && $2 !~ /^Z/ { live=1 }
+    END { exit !live }' <<< "$processes"
+}
 
-  domain=$(echo "$domain" | awk '{print tolower($0)}')
-  test_print_trc "The RAPL pkg name is: $pkg"
-  test_print_trc "The RAPL domain name is: $domain"
+# Validate PL1 on the selected domain, regardless of the RAPL backend.
+# Scope cleanup to this package so all failure paths restore its settings.
+rapl_check_power_limit() (
+  local pkg=$1 domain=$2 pl=$3
+  local path original window enabled target actual actual_window
+  local idle baseline measured tolerance workload_pid="" restore_failed=0
+  local mode=original-limit-relative dynamic_range original_target
+
   get_domain_path "$pkg" "$domain"
+  path=$DOMAIN_PATH
+  [[ $(cat "$path/name") != psys ]] ||
+    block_test "Package $pkg maps to a PSYS domain"
+  [[ $(cat "$path/constraint_0_name") == long_term ]] ||
+    block_test "No long-term power limit for package $pkg $domain"
+  original=$(cat "$path/constraint_0_power_limit_uw") ||
+    block_test "Cannot read original PL1"
+  window=$(cat "$path/constraint_0_time_window_us") ||
+    block_test "Cannot read original PL1 time window"
+  enabled=$(cat "$path/enabled") || block_test "Cannot read RAPL enabled state"
+  [[ $original =~ ^[0-9]+$ && $window =~ ^[0-9]+$ &&
+     $original -gt 0 && $window -gt 0 ]] || block_test "Invalid original PL1 settings"
+  [[ $enabled == 1 ]] || block_test "RAPL control is not enabled"
+  target=$((original * pl / 100))
+  [[ $target -gt 0 && $target -lt $original ]] || die "Invalid PL1 target"
 
-  do_cmd "echo \"$time_win\" > \"$DOMAIN_PATH/constraint_0_time_window_us\""
-  do_cmd "echo \"$limit\" > \"$DOMAIN_PATH/constraint_0_power_limit_uw\""
-}
+  restore_power_limit() {
+    local status=$? i
+    trap - EXIT INT TERM
+    if [[ -n $workload_pid ]]; then
+      # Terminate only this test's private process group, including workers.
+      kill -TERM -- "-$workload_pid" 2>/dev/null ||
+        kill -TERM "$workload_pid" 2>/dev/null || true
+      for ((i = 0; i < 20; i++)); do
+        kill -0 -- "-$workload_pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      if kill -0 -- "-$workload_pid" 2>/dev/null; then
+        kill -KILL -- "-$workload_pid" 2>/dev/null || true
+      fi
+      wait "$workload_pid" 2>/dev/null || true
+      # Orphaned zombies cannot consume CPU power; check live group members.
+      for ((i = 0; i < 20; i++)); do
+        if ! workload_group_alive "$workload_pid"; then
+          break
+        fi
+        sleep 0.1
+      done
+      if workload_group_alive "$workload_pid"; then
+        test_print_trc "Workload process group $workload_pid still has live members"
+        restore_failed=1
+      else
+        test_print_trc "Workload process group $workload_pid stopped"
+      fi
+    fi
+    if [[ $(cat "$path/constraint_0_power_limit_uw") != "$original" ]]; then
+      echo "$original" > "$path/constraint_0_power_limit_uw" || restore_failed=1
+    fi
+    if [[ $(cat "$path/constraint_0_time_window_us") != "$window" ]]; then
+      echo "$window" > "$path/constraint_0_time_window_us" || restore_failed=1
+    fi
+    if [[ $(cat "$path/enabled") != "$enabled" ]]; then
+      echo "$enabled" > "$path/enabled" || restore_failed=1
+    fi
+    [[ $(cat "$path/constraint_0_power_limit_uw") == "$original" &&
+       $(cat "$path/constraint_0_time_window_us") == "$window" &&
+       $(cat "$path/enabled") == "$enabled" ]] || restore_failed=1
+    [[ $restore_failed -eq 0 ]] || die "Failed to restore package $pkg $domain PL1 settings"
+    test_print_trc "Restored PL1=$original uW, window=$window us, enabled=$enabled"
+    exit "$status"
+  }
+  trap restore_power_limit EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  original_target=$target
+  test_print_trc "Original PL1=$original uW; requested $pl% PL1=$target uW"
+  idle=$(measure_domain_power_uw "$path") || die "Cannot measure idle power"
+  test_print_trc "Idle power=$idle uW"
+  command -v setsid >/dev/null || block_test "setsid is required for workload isolation"
+  # Disable job control so setsid does not need to fork a new session leader.
+  set +m
+  setsid stress -c "$(nproc)" -t 60 > /dev/null 2>&1 &
+  workload_pid=$!
+  sleep 2
+  kill -0 "$workload_pid" 2>/dev/null &&
+    [[ $(ps -o pgid= -p "$workload_pid" | tr -d '[:space:]') == "$workload_pid" ]] ||
+    die "CPU workload did not start in a private process group"
+  baseline=$(measure_domain_power_uw "$path") || die "Cannot measure baseline power"
+  test_print_trc "Baseline workload power=$baseline uW"
+
+  # Preserve the original limit-relative test when the load can exercise it.
+  # Otherwise use a percentage of the measured idle-to-load power range.
+  # This fallback tests enforcement, not the original percentage of PL1.
+  if [[ $baseline -le $((target + target / 10)) ]]; then
+    dynamic_range=$((baseline - idle))
+    [[ $dynamic_range -gt 0 ]] ||
+      block_test "No positive idle-to-load power range: idle=$idle load=$baseline uW"
+    target=$((idle + dynamic_range * pl / 100))
+    mode=dynamic-power-range-relative
+    [[ $target -gt $idle && $target -lt $original &&
+       $baseline -gt $((target + target / 10)) ]] ||
+      block_test "Insufficient dynamic power range: idle=$idle load=$baseline target=$target uW"
+  fi
+  test_print_trc "PL1 target mode: $mode"
+  test_print_trc "Original relative target=$original_target uW; selected target=$target uW"
+
+  kill -0 "$workload_pid" 2>/dev/null || die "CPU workload exited before PL1 write"
+  # A successful sysfs write/readback is the capability check, not MSR text.
+  echo "$target" > "$path/constraint_0_power_limit_uw" ||
+    block_test "Cannot write PL1 through powercap (lock or access restriction not established)"
+  actual=$(cat "$path/constraint_0_power_limit_uw") || die "Cannot read back PL1"
+  [[ $actual =~ ^[0-9]+$ && $actual -gt 0 ]] || die "Invalid PL1 readback"
+  # Allow a small hardware quantization difference, but not an unchanged limit.
+  [[ $actual -ne $original && $actual -ge $((target * 99 / 100)) &&
+     $actual -le $((target * 101 / 100)) ]] || die "PL1 readback mismatch: requested=$target actual=$actual"
+  test_print_trc "PL1 write/readback: requested=$target actual=$actual uW"
+
+  if [[ $mode == dynamic-power-range-relative && $actual -le $idle ]]; then
+    block_test "Quantized PL1=$actual uW is not above idle power=$idle uW"
+  fi
+  tolerance=$((actual / 10))
+  [[ $baseline -gt $((actual + tolerance)) ]] ||
+    block_test "Insufficient workload power ($baseline uW) to exercise PL1=$actual uW"
+
+  echo 1000000 > "$path/constraint_0_time_window_us" ||
+    block_test "Cannot configure PL1 time window through powercap"
+  actual_window=$(cat "$path/constraint_0_time_window_us") || die "Cannot read back PL1 time window"
+  [[ $actual_window =~ ^[0-9]+$ && $actual_window -gt 0 &&
+     $actual_window -le 2000000 ]] || die "Unexpected PL1 time window: $actual_window"
+  sleep 5
+  measured=$(measure_domain_power_uw "$path") || die "Cannot measure limited power"
+  kill -0 "$workload_pid" 2>/dev/null || die "CPU workload exited before measurement completed"
+  [[ $(cat "$path/constraint_0_power_limit_uw") == "$actual" &&
+     $(cat "$path/enabled") == 1 ]] || die "PL1 setting changed during measurement"
+  test_print_trc "Limited workload power=$measured uW; PL1=$actual uW; tolerance=$tolerance uW"
+  [[ $measured -ge $((actual - tolerance)) && $measured -le $((actual + tolerance)) &&
+     $measured -lt $baseline ]] || die "Workload power did not converge to configured PL1"
+  test_print_trc "Setting RAPL $domain power limit to $pl% ($mode, $actual uW) is PASS"
+)
 
 # Create workloads on the specified domain
 # Input:
@@ -673,15 +805,7 @@ init_rapl() {
 rapl_power_check() {
   local domain=$1
   local cpu=""
-  local power_limit_ori=""
-  local power_limit_up=""
-  local power_limit_down=100
-  local power_limit_after=""
-  local time_ori=""
-  local limit=""
   local pl=$2
-  local rc=""
-  local sp=""
 
   domain=$(echo "$domain" | awk '{print tolower($0)}')
   [[ -n $domain ]] || "Please specify RAPL domain to be tested!"
@@ -763,80 +887,9 @@ rapl_power_check() {
       done
     fi
   elif [[ $CHECK_POWER_LIMIT -eq 1 ]]; then
-    # Judge whether power limit is unlocked or not in BIOS
-    # Skip this case if BIOS locked pkg or core power limit change
-
-    if power_limit_unlock_check "$domain"; then
-      for ((pkg = 0; pkg < NUM_CPU_PACKAGES; pkg++)); do
-        # Save the original power limit and time value
-        get_domain_path "$pkg" "$domain"
-        client_domain=$(cat "$DOMAIN_PATH"/name)
-        [[ "$client_domain" != psys ]] || break
-        test_print_trc "Original $domain sysfs path: $DOMAIN_PATH"
-        power_limit_ori="$(cat "$DOMAIN_PATH"/constraint_0_power_limit_uw)"
-        time_ori="$(cat "$DOMAIN_PATH"/constraint_0_power_limit_uw)"
-        test_print_trc "Original $domain power limit: $power_limit_ori uwatts"
-
-        # Set the power limit and time value
-        echo "Received power limit test value: $pl percentage"
-        limit=$(("$pl" * "$power_limit_ori" / 100))
-        test_print_trc "Real Power limit test value: $limit uwatts"
-        power_limit_up=$((10 * "$power_limit_ori" / 100))
-        time_win=1000000
-        set_power_limit "$pkg" "$domain" "$limit" "$time_win"
-
-        # Run workload to get rapl domain power watt after setting power limit
-        create_test_load "$domain"
-        sleep 2
-
-        if is_server_platform; then
-          sp=$(("$pkg" + 3))
-          do_cmd "turbostat --quiet --show Package,Core,PkgWatt -o tc.log sleep 1"
-          test_print_trc "Server turbostat log:"
-          cat tc.log
-          if [[ $NUM_CPU_PACKAGES -eq 1 ]]; then
-            power_limit_after="$(awk '{print $2}' tc.log | sed '/^\s*$/d' |
-              sed -n ''"$sp"',1p')"
-          else
-            power_limit_after="$(awk '{print $3}' tc.log | sed '/^\s*$/d' |
-              sed -n ''"$sp"',1p')"
-          fi
-          test_print_trc "Server power limit after: $power_limit_after"
-          [[ -n "$power_limit_after" ]] ||
-            die "Fail to get current power from server turbostat"
-          power_limit_after="$(echo "scale=2;$power_limit_after * 1000000" | bc)"
-        else
-          get_power_consumed_server "turbostat" "$pkg" "$domain" "$MEASURE_INTERVAL"
-          test_print_trc "$domain power after setting limit: $CUR_POWER watts"
-          [[ -n "$CUR_POWER" ]] || die "Fail to get current power from turbostat"
-          power_limit_after="$(echo "scale=2;$CUR_POWER * 1000000" | bc)"
-        fi
-        power_limit_after="${power_limit_after%.*}"
-        clear_all_test_load
-
-        # Restore the power limit value to origin
-        set_power_limit "$pkg" "$domain" "$power_limit_ori" "$time_ori"
-
-        test_print_trc "Original power limit value: $power_limit_ori uwatts"
-        test_print_trc "Configured power limit value: $limit uwatts"
-        test_print_trc "After setting power limit value: $power_limit_after uwatts"
-        delta=$(("$limit" - "$power_limit_after"))
-        if [[ $delta -lt 0 ]]; then
-          delta=$((0 - "$delta"))
-        fi
-        test_print_trc "The delta power after setting limit: $delta uwatts"
-
-        # The accepted pkg watts error range is 100 uwatts to 10% of TDP
-        if [[ "$delta" -gt "$power_limit_down" ]] &&
-          [[ "$delta" -lt "$power_limit_up" ]]; then
-          test_print_trc "Setting RAPL $domain rapl power limit to $pl is PASS"
-        else
-          die "The power gap after setting limit to $pl percentage: $delta uwatts"
-        fi
-      done
-    else
-      block_test "$domain power limit is locked by BIOS, block this case."
-    fi
+    for ((pkg = 0; pkg < NUM_CPU_PACKAGES; pkg++)); do
+      rapl_check_power_limit "$pkg" "$domain" "$pl" || exit $?
+    done
   else
     die "Test type is empty! Please specific energy or power tests!"
   fi
