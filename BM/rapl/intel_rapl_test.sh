@@ -1429,12 +1429,17 @@ rapl_control_enable_disable_pl() {
 # Meanwhile judge if RAPL control disable expected or not
 rapl_control_enable_disable_pl4() {
   local test_pl4=$1
+  local path domain_name
+  local -a domains=()
 
-  domain_num=$(ls /sys/class/powercap/ | grep -c intel-rapl:)
-  [[ -n "$domain_num" ]] || block_test "intel-rapl sysfs is not available."
+  for path in /sys/class/powercap/intel-rapl:*; do
+    [[ -d $path ]] || continue
+    domains+=("$path")
+  done
+  [[ ${#domains[@]} -gt 0 ]] || block_test "intel-rapl sysfs is not available."
 
-  for ((i = 1; i <= domain_num; i++)); do
-    domain_name=$(ls /sys/class/powercap/ | grep intel-rapl: | sed -n "$i,1p")
+  for path in "${domains[@]}"; do
+    domain_name=${path##*/}
     test_print_trc "------Testing domain name: $domain_name------"
     ori_pl4=$(rdmsr 0x601)
 
