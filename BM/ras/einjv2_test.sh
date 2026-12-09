@@ -83,11 +83,12 @@ prepare_einj_v2() {
   fi
 
   # Configure EINJ v2 parameters
+  # Only a single component (id0/syndrome0) is set
+  # using two components simulates a correlated multi-device fault that
+  # is escalated to UCNA.
   [[ -w param2 ]] && echo 0xfffffffffffff000 >param2
   [[ -w component_id0 ]] && echo 0x1 >component_id0
   [[ -w component_syndrome0 ]] && echo 0x4 >component_syndrome0
-  [[ -w component_id1 ]] && echo 0x2 >component_id1
-  [[ -w component_syndrome1 ]] && echo 0x4 >component_syndrome1
   [[ -w flags ]] && echo 0xa >flags
   [[ -w notrigger ]] && echo 0 >notrigger
   popd >/dev/null || return
