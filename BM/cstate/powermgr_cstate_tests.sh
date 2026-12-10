@@ -127,18 +127,26 @@ please ignore this test case."
 test_cstate_switch_idle() {
   local usage_before=()
   local usage_after=()
-  local cpus=""
-  local states=""
+  local -a cpus=()
+  local -a states=()
   local cpu_num=""
+  local cpu_path state_path cpu state
 
-  cpus=$(ls "$CPU_BUS_SYSFS_PATH" | xargs)
+  for cpu_path in "$CPU_BUS_SYSFS_PATH"/cpu[0-9]*; do
+    [[ -d "$cpu_path" && ${cpu_path##*/} =~ ^cpu[0-9]+$ ]] || continue
+    cpus+=("${cpu_path##*/}")
+  done
   cpu_num=$(lscpu | grep "^CPU(s)" | awk '{print $2}')
 
-  if [[ -n "$cpus" ]]; then
-    for cpu in $cpus; do
-      states=$(ls "$CPU_BUS_SYSFS_PATH"/"$cpu"/cpuidle | grep state | xargs)
-      if [[ -n "$states" ]]; then
-        for state in $states; do
+  if ((${#cpus[@]} > 0)); then
+    for cpu in "${cpus[@]}"; do
+      states=()
+      for state_path in "$CPU_BUS_SYSFS_PATH"/"$cpu"/cpuidle/state[0-9]*; do
+        [[ -d "$state_path" && ${state_path##*/} =~ ^state[0-9]+$ ]] || continue
+        states+=("${state_path##*/}")
+      done
+      if ((${#states[@]} > 0)); then
+        for state in "${states[@]}"; do
           # Disable stateX of cpuX
           echo 1 >"${CPU_SYSFS_PATH}/${cpu}/cpuidle/${state}/disable"
         done
@@ -150,7 +158,7 @@ test_cstate_switch_idle() {
     die "fail to get cpu sysfs directory"
   fi
 
-  for state in $states; do
+  for state in "${states[@]}"; do
     test_print_trc ------ loop for "$state" ------
 
     # Count usage of the stateX of cpuX before enable stateX
@@ -162,7 +170,7 @@ test_cstate_switch_idle() {
     done
 
     # Enable stateX of cpuX
-    for cpu in $cpus; do
+    for cpu in "${cpus[@]}"; do
       echo 0 >"${CPU_SYSFS_PATH}/${cpu}/cpuidle/${state}/disable"
     done
 
@@ -451,7 +459,13 @@ disable_cc_check_pc() {
   local columns=""
 
   cpu_num=$(lscpu | grep "^CPU(s)" | awk '{print $2}')
-  state_num=$(ls "$CPU_BUS_SYSFS_PATH"/cpu0/cpuidle | grep -c state)
+  local state_path
+  state_num=0
+  for state_path in "$CPU_BUS_SYSFS_PATH"/cpu0/cpuidle/state[0-9]*; do
+    [[ -d "$state_path" && ${state_path##*/} =~ ^state[0-9]+$ ]] || continue
+    ((state_num+=1))
+  done
+  ((state_num > 0)) || block_test "No CPUIdle states found on cpu0"
   columns="Pkg%pc2,Pkg%pc3,Pkg%pc6,Pkg%pc7,Pkg%pc8,Pkg%pc9,Pk%pc10"
 
   cc_state_disable_enable "$cc" 1
