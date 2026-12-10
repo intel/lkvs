@@ -238,54 +238,152 @@ when $current_cpuidle_driver is running"
 when $current_cpuidle_driver is running."
 }
 
-# The Core C6 is the deepest cstate on Intel® Server platforms
-test_server_all_cpus_deepest_cstate() {
-  local unexpected_cstate=0.00
+# Check one residency sample per online core or PMU representative CPU.
+# Ignore the summary row.
+check_server_residency() {
+  local column=$1
+  local msr=$2
+  local cpu siblings online output rc mask representatives
+  local selection=core unit=core
+  local cpu_map=""
+  local -A cores=()
 
-  columns="sysfs,CPU%c1,CPU%c6"
-  turbostat_output=$(turbostat -i 10 --quiet \
-    --show $columns sleep 10 2>&1)
-  test_print_trc "Turbostat log: $turbostat_output"
-  all_deepest_cstate=$(echo "$turbostat_output" |
-    awk '{for(i=0;++i<=NF;)a[i]=a[i]?a[i] FS $i:$i} END{for(i=0;i++<=NF;)print a[i]}' | grep "CPU%c6")
-  test_print_trc "The deepest core cstate is: $all_deepest_cstate"
-  if [[ -z $all_deepest_cstate ]]; then
-    block_test "The CPUs cstate is not available."
-  elif [[ $all_deepest_cstate =~ $unexpected_cstate ]] && [[ ! "$all_deepest_cstate" == *"100.00"* ]]; then
-    test_print_trc "Getting CPU C6 state by reading MSR 0x3fd:"
-    rdmsr -a 0x3fd
-    die "The CPU Core did not enter the deepest cstate!"
+  if [[ -n ${3:-} ]]; then
+    mask=$(cat "$3") || block_test "Cannot read module PMU cpumask"
+    representatives=$(LC_ALL=C awk -v mask="$mask" 'BEGIN {
+      n = split(mask, ranges, ",")
+      if (!n) exit 1
+      for (i = 1; i <= n; i++) {
+        if (ranges[i] !~ /^[0-9]+(-[0-9]+)?$/) exit 1
+        k = split(ranges[i], bounds, "-")
+        first = bounds[1] + 0
+        last = (k == 2 ? bounds[2] + 0 : first)
+        if (last < first || last > 1048575) exit 1
+        for (j = first; j <= last; j++) {
+          if (seen[j]++) exit 1
+          print j
+        }
+      }
+    }') || block_test "Invalid module PMU cpumask: $mask"
+    while IFS= read -r cpu; do
+      [[ -d "$CPU_SYSFS_PATH/cpu$cpu" ]] ||
+        block_test "Unknown module representative CPU $cpu"
+      if [[ -f "$CPU_SYSFS_PATH/cpu$cpu/online" ]]; then
+        online=$(cat "$CPU_SYSFS_PATH/cpu$cpu/online") ||
+          block_test "Cannot read online status for CPU $cpu"
+        [[ $online == 1 ]] || block_test "Module representative CPU $cpu is not online"
+      fi
+      cores["$cpu"]=1
+      cpu_map+=" $cpu=$cpu"
+    done <<< "$representatives"
+    selection=$mask
+    unit=module
+    test_print_trc "Module PMU representative CPUs: $mask"
   else
-    test_print_trc "All the CPUs core enter the deepest cstate!"
+    for cpu in "$CPU_SYSFS_PATH"/cpu[0-9]*; do
+      [[ -d "$cpu" ]] || continue
+      if [[ -f "$cpu/online" ]]; then
+        online=$(cat "$cpu/online") || block_test "Cannot read $cpu/online"
+        [[ $online == 0 ]] && continue
+        [[ $online == 1 ]] || block_test "Invalid online status for $cpu"
+      fi
+      siblings=$(cat "$cpu/topology/thread_siblings_list") ||
+        block_test "Cannot read core topology for $cpu"
+      [[ -n $siblings ]] || block_test "Empty core topology for $cpu"
+      cores["$siblings"]=1
+      cpu_map+=" ${cpu##*/cpu}=$siblings"
+    done
+    [[ ${#cores[@]} -gt 0 ]] || block_test "No online cores found"
+
   fi
+  [[ ${#cores[@]} -gt 0 ]] || block_test "No online $unit samples expected"
+
+  output=$(LC_ALL=C turbostat -i 10 --quiet --cpu "$selection" \
+    --show "CPU,$column" sleep 10 2>&1) ||
+    block_test "Failed to measure $column: $output"
+  test_print_trc "Turbostat log: $output"
+
+  # A zero is a valid measurement but a failed entry test. Missing or
+  # malformed samples are measurement failures, not evidence of entry.
+  rc=0
+  LC_ALL=C awk -v metric="$column" -v expected="${#cores[@]}" \
+    -v cpu_map="$cpu_map" -v unit="$unit" '
+    BEGIN {
+      n = split(cpu_map, entries, " ")
+      for (i = 1; i <= n; i++) {
+        split(entries[i], pair, "=")
+        groups[pair[1]] = pair[2]
+      }
+    }
+    {
+      for (i = 1; i <= NF; i++) {
+        if ($i == "CPU") cpu_col = i
+        if ($i == metric) value_col = i
+      }
+      if (cpu_col && value_col && $cpu_col == "CPU") {
+        headers++
+        next
+      }
+      if (!headers || NF == 0 || $cpu_col == "-") next
+      if ($cpu_col !~ /^[0-9]+$/ || NF < cpu_col || NF < value_col ||
+          !($cpu_col in groups) || seen[groups[$cpu_col]]++) {
+        print "Invalid or duplicate " unit " sample: " $0
+        invalid = 1
+        next
+      }
+      value = $value_col
+      if (value !~ /^[0-9]+([.][0-9]+)?$/ || value + 0 > 100) {
+        print "Invalid " metric " sample: " $0
+        invalid = 1
+        next
+      }
+      count++
+      if (value + 0 == 0) {
+        print "CPU " $cpu_col " has zero " metric
+        zero = 1
+      }
+    }
+    END {
+      printf "%s: %d/%d valid %s samples\n", metric, count, expected, unit
+      if (invalid || headers != 1 || count != expected) exit 2
+      if (zero) exit 10
+    }
+  ' <<< "$output" || rc=$?
+
+  case $rc in
+    0) test_print_trc "All reported ${unit}s have nonzero $column residency" ;;
+    10)
+      test_print_trc "Getting $column residency by reading MSR $msr:"
+      rdmsr -a "$msr"
+      die "At least one $unit has zero $column residency"
+      ;;
+    *) block_test "Incomplete or invalid $column residency measurement" ;;
+  esac
 }
 
-# Verify if the ATOM server platform CPUs can enter the MC6 state
-test_server_all_cpus_mc6() {
-  local unexpected_cstate=0.00
-  local cpu_model=""
+# The Core C6 is the deepest cstate on Intel® Server platforms
+test_server_all_cpus_deepest_cstate() {
+  check_server_residency CPU%c6 0x3fd
+}
 
-  cpu_model=$(lscpu | grep Model: | awk '{print $2}')
-  if [[ $cpu_model -eq 175 ]] || [[ $cpu_model -eq 221 ]]; then
-    columns="sysfs,CPU%c1,CPU%c6,Mod%c6"
-    turbostat_output=$(turbostat -i 10 --quiet \
-      --show $columns sleep 10 2>&1)
-    test_print_trc "Turbostat log: $turbostat_output"
-    all_mc6_cstate=$(echo "$turbostat_output" |
-      awk '{for(i=0;++i<=NF;)a[i]=a[i]?a[i] FS $i:$i} END{for(i=0;i++<=NF;)print a[i]}' | grep "Mod%c6")
-    test_print_trc "The MC6 cstate is: $all_mc6_cstate"
-    if [[ -z $all_mc6_cstate ]]; then
-      block_test "The CPUs cstate is not available."
-    elif [[ $all_mc6_cstate =~ $unexpected_cstate ]] && [[ ! "$all_mc6_cstate" == *"100.00"* ]]; then
-      test_print_trc "Getting CPU MC6 state by reading MSR 0x664:"
-      rdmsr -a 0x664
-      die "The CPU did not enter the MC6 cstate!"
-    else
-      test_print_trc "All the CPUs enter the MC6 cstate!"
+# Verify Module C6 using enumerated PMU domains instead of CPU model IDs.
+test_server_all_cpus_mc6() {
+  local pmu=/sys/bus/event_source/devices/cstate_module
+  local columns
+
+  columns=$(LC_ALL=C turbostat --list 2>&1) ||
+    block_test "Cannot enumerate turbostat columns: $columns"
+  if [[ ! -d "$pmu" ]]; then
+    if grep -Eq '(^|,)Mod%c6(,|$)' <<< "$columns"; then
+      block_test "Module C6 is reported by turbostat but module PMU is unavailable"
     fi
-  else
-    skip_test "SUT does not support module cstate."
+    skip_test "Module C6 is not enumerated by the kernel or turbostat"
   fi
+  [[ -r "$pmu/events/c6-residency" && -r "$pmu/cpumask" ]] ||
+    block_test "Module C6 PMU event or cpumask is unavailable"
+  grep -Eq '(^|,)Mod%c6(,|$)' <<< "$columns" ||
+    block_test "Module C6 PMU is present but turbostat lacks Mod%c6"
+  check_server_residency Mod%c6 0x664 "$pmu/cpumask"
 }
 
 # The Core C6 is only supported on Intel® Server platform
