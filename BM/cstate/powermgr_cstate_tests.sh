@@ -762,18 +762,7 @@ verify_single_cpu_freq() {
   local current_freq=""
   local delta=0
   local turbo_on=""
-  local states=()
   local cpu_no_turbo_mode="/sys/devices/system/cpu/intel_pstate/no_turbo"
-
-  # Get the CPUs num and the deepest idle cstate number
-  cpus_num=$(lscpu | grep "On-line CPU(s) list" | awk '{print $NF}' | awk -F "-" '{print $2}')
-
-  # Use a while loop with read -a to read the output into the array
-  while IFS= read -r line; do
-    states+=("$line")
-  done < <(grep . /sys/devices/system/cpu/cpu0/cpuidle/state*/name | awk -F "/" '{print $(NF-1)}')
-
-  length=${#states[@]}
 
   turbo_on=$(cat "$cpu_no_turbo_mode")
 
@@ -818,13 +807,6 @@ verify_single_cpu_freq() {
     'BEGIN{printf "%.1f\n", x-y}')
   test_print_trc "Delta freq between max_freq and current_freq is:$delta MHz"
 
-  # Enable all the CPUs idle cstate
-  for ((i = 0; i < length; i++)); do
-    for ((j = 0; j <= cpus_num; j++)); do
-      do_cmd "echo 0 > grep . /sys/devices/system/cpu/cpu$j/cpuidle/state$i/disable"
-    done
-  done
-
   if [[ $(echo "$delta > 100" | bc) -eq 1 ]]; then
     if power_limit_check; then
       test_print_trc "The package and core power limitation is asserted."
@@ -841,53 +823,80 @@ verify_single_cpu_freq() {
 
 # Function to verify the turbo frequency of a single CPU
 # when all CPUs are in P0, L1, C1, or C1E states
-turbo_freq_when_idle() {
-  local cpu_num=""
-  local states=()
+turbo_freq_when_idle() (
   local idle_state=$1
+  local cpu state path name value target index
+  local -A saved=() disable_paths=()
+  local -a states=()
 
-  # Get the CPUs num and the deepest idle cstate number
-  cpus_num=$(lscpu | grep "On-line CPU(s) list" | awk '{print $NF}' | awk -F "-" '{print $2}')
-
-  # Use a while loop with read -a to read the output into the array
-  while IFS= read -r line; do
-    states+=("$line")
-  done < <(grep . /sys/devices/system/cpu/cpu0/cpuidle/state*/name | awk -F "/" '{print $(NF-1)}')
-
-  length=${#states[@]}
-  test_print_trc "The deepest core cstate num is: $length"
-
-  # Enable the idle state for all the CPUs
-  # If test idle state is POLL/C1/C1E, then disable all the other deeper idle cstate
-  if [[ "$idle_state" == POLL ]]; then
-    for ((i = 1; i < length; i++)); do
-      for ((j = 0; j <= cpus_num; j++)); do
-        do_cmd "echo 1 > grep . /sys/devices/system/cpu/cpu$j/cpuidle/state$i/disable"
-      done
+  # Validate every CPU before changing any idle state. Do not enable a state
+  # that was disabled by the platform or OS policy.
+  for cpu in "$CPU_SYSFS_PATH"/cpu[0-9]*/cpuidle; do
+    [[ -d "$cpu" ]] || continue
+    states=("$cpu"/state[0-9]*)
+    target=""
+    for state in "${states[@]}"; do
+      [[ -d "$state" ]] || continue
+      name=$(cat "$state/name") || die "Cannot read $state/name"
+      path="$state/disable"
+      value=$(cat "$path") || die "Cannot read $path"
+      [[ "$value" == 0 || "$value" == 1 ]] || die "Invalid value for $path"
+      saved["$path"]=$value
+      if [[ "$name" == "$idle_state" ]]; then
+        [[ -z "$target" ]] || block_test "Duplicate $idle_state state on $cpu"
+        target=${state##*state}
+        [[ "$value" == 0 ]] || block_test "$idle_state is disabled on $cpu"
+      fi
     done
-  elif [[ "$idle_state" == C1 ]]; then
-    for ((i = 2; i < length; i++)); do
-      for ((j = 0; j <= cpus_num; j++)); do
-        do_cmd "echo 1 > grep . /sys/devices/system/cpu/cpu$j/cpuidle/state$i/disable"
-      done
+    [[ -n "$target" ]] || block_test "The $idle_state state is not present on $cpu"
+    for state in "${states[@]}"; do
+      [[ -d "$state" ]] || continue
+      index=${state##*state}
+      [[ "$index" =~ ^[0-9]+$ ]] || die "Invalid idle state index: $state"
+      if (( 10#$index > 10#$target )); then
+        path="$state/disable"
+        disable_paths["$path"]=1
+      fi
     done
-  elif [[ "$idle_state" == C1E ]]; then
-    if grep -q 'C1E' /sys/devices/system/cpu/cpu0/cpuidle/state*/name; then
-      for ((i = 3; i < length; i++)); do
-        for ((j = 0; j <= cpus_num; j++)); do
-          do_cmd "echo 1 > grep . /sys/devices/system/cpu/cpu$j/cpuidle/state$i/disable"
-        done
-      done
-    else
-      block_test "The C1E state is not present"
+  done
+  [[ ${#saved[@]} -gt 0 ]] || block_test "No CPUIdle states found"
+
+  # Invoked indirectly by the EXIT trap.
+  # shellcheck disable=SC2317
+  restore_idle_states() {
+    local status=$? file current failed=0
+    trap - EXIT INT TERM
+    for file in "${!saved[@]}"; do
+      if ! current=$(cat "$file"); then
+        failed=1
+        continue
+      fi
+      if [[ "$current" != "${saved[$file]}" ]]; then
+        printf '%s\n' "${saved[$file]}" > "$file" || failed=1
+      fi
+      [[ $(cat "$file") == "${saved[$file]}" ]] || failed=1
+    done
+    if [[ $failed -ne 0 ]]; then
+      test_print_err "Failed to restore original CPUIdle configuration"
+      exit 1
     fi
-  fi
+    test_print_trc "Original CPUIdle configuration restored"
+    exit "$status"
+  }
+  trap restore_idle_states EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
-  # Run a 100% stress workload exclusively on CPU0 and verify the turbo frequency
-  # If the turbo frequency does not meet the expected value
-  # Then determine whether a thermal limitation has been reached
+  for path in "${!disable_paths[@]}"; do
+    if [[ ${saved[$path]} != 1 ]]; then
+      printf '1\n' > "$path" || die "Cannot disable $path"
+    fi
+    [[ $(cat "$path") == 1 ]] || die "Disable readback mismatch: $path"
+  done
+  test_print_trc "Verified deeper idle states disabled for $idle_state"
+
   verify_single_cpu_freq
-}
+)
 
 while getopts :t:H arg; do
   case $arg in
