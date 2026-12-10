@@ -99,7 +99,7 @@ $core_power_limitation_log"
   fi
 }
 
-# Function to verify if Intel_idle driver refer to BIOS _CST table
+# Check idle-state names without inferring the ACPI table used.
 test_cstate_table_name() {
   local cstate_name=""
   local name=""
@@ -111,7 +111,7 @@ test_cstate_table_name() {
     die "Intel_idle driver refers to ACPI cstate table."
   else
     test_print_trc "$cstate_name"
-    test_print_trc "Intel_idle driver refers to BIOS _CST table."
+    test_print_trc "No ACPI-prefixed idle state names detected."
   fi
 }
 
@@ -826,6 +826,7 @@ verify_single_cpu_freq() {
 turbo_freq_when_idle() (
   local idle_state=$1
   local cpu state path name value target index
+  local cpu_count=0 missing_count=0
   local -A saved=() disable_paths=()
   local -a states=()
 
@@ -833,7 +834,9 @@ turbo_freq_when_idle() (
   # that was disabled by the platform or OS policy.
   for cpu in "$CPU_SYSFS_PATH"/cpu[0-9]*/cpuidle; do
     [[ -d "$cpu" ]] || continue
+    cpu_count=$((cpu_count + 1))
     states=("$cpu"/state[0-9]*)
+    [[ -d ${states[0]} ]] || block_test "No CPUIdle states found on $cpu"
     target=""
     for state in "${states[@]}"; do
       [[ -d "$state" ]] || continue
@@ -842,13 +845,18 @@ turbo_freq_when_idle() (
       value=$(cat "$path") || die "Cannot read $path"
       [[ "$value" == 0 || "$value" == 1 ]] || die "Invalid value for $path"
       saved["$path"]=$value
-      if [[ "$name" == "$idle_state" ]]; then
+      # ACPI LPI may expose C1e instead of C1E. Match the full name.
+      if [[ "${name,,}" == "${idle_state,,}" ]]; then
         [[ -z "$target" ]] || block_test "Duplicate $idle_state state on $cpu"
         target=${state##*state}
         [[ "$value" == 0 ]] || block_test "$idle_state is disabled on $cpu"
       fi
     done
-    [[ -n "$target" ]] || block_test "The $idle_state state is not present on $cpu"
+    if [[ -z "$target" ]]; then
+      missing_count=$((missing_count + 1))
+      continue
+    fi
+    [[ "$target" =~ ^[0-9]+$ ]] || die "Invalid idle state index: $target"
     for state in "${states[@]}"; do
       [[ -d "$state" ]] || continue
       index=${state##*state}
@@ -860,6 +868,11 @@ turbo_freq_when_idle() (
     done
   done
   [[ ${#saved[@]} -gt 0 ]] || block_test "No CPUIdle states found"
+  if [[ $missing_count -eq $cpu_count ]]; then
+    skip_test "The $idle_state state is not present on any CPU"
+  elif [[ $missing_count -ne 0 ]]; then
+    block_test "The $idle_state state is not present on all CPUs"
+  fi
 
   # Invoked indirectly by the EXIT trap.
   # shellcheck disable=SC2317
