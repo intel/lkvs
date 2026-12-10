@@ -616,20 +616,217 @@ perf_server_cstat_update() {
   fi
 }
 
+# Discover online package IDs independently of the perf output.
+server_package_ids() {
+  local cpu pkg online
+  for cpu in "$CPU_SYSFS_PATH"/cpu[0-9]*; do
+    [[ -d "$cpu" ]] || return 1
+    if [[ -f "$cpu/online" ]]; then
+      online=$(cat "$cpu/online") || return 1
+      [[ $online == 0 ]] && continue
+      [[ $online == 1 ]] || return 1
+    fi
+    pkg=$(cat "$cpu/topology/physical_package_id") || return 1
+    [[ $pkg =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$pkg"
+  done
+}
+
+# Match CPU identity before sharing a platform-specific MSR decoding.
+package_cpu_identity() {
+  LC_ALL=C awk -v cpu="$1" '
+    BEGIN { RS=""; FS="\n" }
+    {
+      id=vendor=family=model=stepping=""
+      for (i=1; i<=NF; i++) {
+        split($i, fields, ":")
+        key=fields[1]; value=fields[2]
+        gsub(/[[:space:]]/, "", key)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+        if (key=="processor") id=value
+        if (key=="vendor_id") vendor=value
+        if (key=="cpufamily") family=value
+        if (key=="model") model=value
+        if (key=="stepping") stepping=value
+      }
+      if (id==cpu && vendor!="" && family~/^[0-9]+$/ &&
+          model~/^[0-9]+$/ && stepping~/^[0-9]+$/) {
+        print vendor ":" family ":" model ":" stepping
+        found=1
+        exit
+      }
+    }
+    END { if (!found) exit 1 }
+  ' /proc/cpuinfo
+}
+
+# Normalize hexadecimal text without signed shell arithmetic.
+package_limit_raw() {
+  local raw=$1
+  raw=${raw,,}
+  raw=${raw#0x}
+  [[ $raw =~ ^[0-9a-f]+$ ]] || return 1
+  raw=${raw#"${raw%%[!0]*}"}
+  printf '%s\n' "${raw:-0}"
+}
+
+# Use turbostat's platform-specific decoding, not the raw MSR encoding.
+# Return 0 if all packages allow the state, 1 if none do, 2 otherwise.
+package_state_allowed() {
+  local target=$1 log=$2 packages=$3 line cpu pkg depth label
+  local allowed=0 denied=0 missing=0
+  local raw identity key path online known_depth
+  local -A limits=() decoded_cpu=() decoded_raw=() known=() inferred=()
+  local raw_pattern='MSR_PKG_CST_CONFIG_CONTROL:[[:space:]]*0x([[:xdigit:]]+)'
+  local pattern='cpu([0-9]+):.*pkg-cstate-limit=[0-9]+[[:space:]]*\(([^)]+)\)'
+  local old_pattern='cpu([0-9]+):.*pkg-cstate-limit=[0-9]+:[[:space:]]*(pc[0-9]+[nrs]?|unlimited|unknown|reserved)'
+
+  while IFS= read -r line; do
+    if [[ $line =~ $pattern ]] || [[ $line =~ $old_pattern ]]; then
+      cpu=${BASH_REMATCH[1]}
+      label=${BASH_REMATCH[2]}
+      pkg=$(cat "$CPU_SYSFS_PATH/cpu$cpu/topology/physical_package_id") || return 2
+      case "$label" in
+        pc0|pc1|pc2|pc3|pc4|pc6|pc6n|pc6r|pc7|pc7s|pc8|pc9|pc10)
+          depth=${label#pc}
+          depth=${depth%[nrs]}
+          ;;
+        unlimited) depth=100 ;;
+        *) return 2 ;;
+      esac
+      if [[ -n ${limits[$pkg]+x} && ${limits[$pkg]} != "$depth" ]]; then
+        return 2
+      fi
+      limits[$pkg]=$depth
+      if [[ $line =~ $raw_pattern ]]; then
+        raw=$(package_limit_raw "${BASH_REMATCH[1]}") || return 2
+        decoded_cpu[$cpu]=$depth
+        decoded_raw[$cpu]=$raw
+      fi
+    fi
+  done <<< "$log"
+
+  while IFS= read -r pkg; do
+    [[ -n ${limits[$pkg]+x} ]] || missing=1
+  done <<< "$packages"
+
+  # Older turbostat may decode only one CPU on a multi-package system.
+  # Reuse a decoding only for matching CPU identity and unchanged raw MSR.
+  if ((missing)); then
+    for cpu in "${!decoded_cpu[@]}"; do
+      identity=$(package_cpu_identity "$cpu") || return 2
+      raw=$(rdmsr -p "$cpu" 0xe2) || return 2
+      raw=$(package_limit_raw "$raw") || return 2
+      [[ $raw == "${decoded_raw[$cpu]}" ]] || return 2
+      key="$identity/$raw"
+      if [[ -n ${known[$key]+x} && ${known[$key]} != "${decoded_cpu[$cpu]}" ]]; then
+        return 2
+      fi
+      known[$key]=${decoded_cpu[$cpu]}
+    done
+    for path in "$CPU_SYSFS_PATH"/cpu[0-9]*; do
+      [[ -d $path ]] || return 2
+      if [[ -f "$path/online" ]]; then
+        online=$(cat "$path/online") || return 2
+        [[ $online == 0 ]] && continue
+        [[ $online == 1 ]] || return 2
+      fi
+      pkg=$(cat "$path/topology/physical_package_id") || return 2
+      [[ $pkg =~ ^[0-9]+$ ]] || return 2
+      [[ -n ${limits[$pkg]+x} ]] && continue
+      cpu=${path##*/cpu}
+      identity=$(package_cpu_identity "$cpu") || return 2
+      raw=$(rdmsr -p "$cpu" 0xe2) || return 2
+      raw=$(package_limit_raw "$raw") || return 2
+      key="$identity/$raw"
+      [[ -n ${known[$key]+x} ]] || return 2
+      known_depth=${known[$key]}
+      if [[ -n ${inferred[$pkg]+x} && ${inferred[$pkg]} != "$known_depth" ]]; then
+        return 2
+      fi
+      inferred[$pkg]=$known_depth
+    done
+    for pkg in "${!inferred[@]}"; do
+      limits[$pkg]=${inferred[$pkg]}
+      test_print_trc "Package $pkg limit inferred from matching CPU identity and raw MSR"
+    done
+  fi
+
+  while IFS= read -r pkg; do
+    [[ -n ${limits[$pkg]+x} ]] || return 2
+    if ((limits[$pkg] >= target)); then
+      ((allowed+=1))
+    else
+      ((denied+=1))
+    fi
+  done <<< "$packages"
+  ((allowed > 0 && denied == 0)) && return 0
+  ((denied > 0 && allowed == 0)) && return 1
+  return 2
+}
+
+require_package_state() {
+  local target=$1 packages log rc=0
+  packages=$(server_package_ids) || block_test "Cannot discover online packages"
+  packages=$(printf '%s\n' "$packages" | sort -un)
+  [[ -n $packages ]] || block_test "No online packages found"
+  log=$(LC_ALL=C turbostat --debug sleep 1 2>&1) ||
+    block_test "Cannot read package C-state limit: $log"
+  package_state_allowed "$target" "$log" "$packages" || rc=$?
+  case "$rc" in
+    0) test_print_trc "PC$target allowed by decoded package limit on all packages" ;;
+    1) skip_test "PC$target excluded by current package C-state limit" ;;
+    *) block_test "Cannot establish uniform PC$target applicability across packages" ;;
+  esac
+}
+
+# Validate exactly one numeric count per expected socket and event.
+# Malformed or incomplete measurements take precedence over zero counts.
+check_package_perf_counts() {
+  local output=$1 packages=$2 event=$3
+  local socket instances count name rest pkg zero=0
+  local -A expected=() seen=()
+  while IFS= read -r pkg; do
+    expected["S$pkg"]=1
+  done <<< "$packages"
+  while read -r socket instances count name rest; do
+    [[ $socket =~ ^S[0-9]+$ ]] || continue
+    if [[ -z ${expected[$socket]+x} || -n ${seen[$socket]+x} ||
+          ! $instances =~ ^[1-9][0-9]*$ || ! $count =~ ^[0-9]+$ ||
+          $name != "$event" ]]; then
+      block_test "Invalid package perf sample: $socket $instances $count $name $rest"
+    fi
+    seen[$socket]=1
+    test_print_trc "$socket $event counter: $count"
+    [[ $count =~ ^0+$ ]] && zero=1
+  done <<< "$output"
+  [[ ${#seen[@]} -eq ${#expected[@]} ]] || block_test "Missing package perf samples for $event"
+  test_print_trc "$event: ${#seen[@]}/${#expected[@]} valid package samples"
+  [[ $zero == 0 ]] || die "$event has zero counter on at least one package"
+}
+
+perf_package_state_update() {
+  local target=$1 event="cstate_pkg/c$1-residency/" packages output
+  local pmu=/sys/bus/event_source/devices/cstate_pkg
+  require_package_state "$target"
+  [[ -r "$pmu/events/c$target-residency" ]] ||
+    block_test "Package PMU event $event is unavailable"
+  packages=$(server_package_ids) || block_test "Cannot discover online packages"
+  packages=$(printf '%s\n' "$packages" | sort -un)
+  [[ -n $packages ]] || block_test "No online packages found"
+  output=$(LC_ALL=C perf stat -a --per-socket --no-big-num -e "$event" sleep 20 2>&1) ||
+    block_test "perf failed for $event: $output"
+  test_print_trc "Package perf log: $output"
+  check_package_perf_counts "$output" "$packages" "$event"
+}
+
 # Function to check if the server platform can enter the runtime PC2 state
 # by reading the data using the turbostat tool
 runtime_pc2_entry() {
   local pc2_val=""
   local time_to_enter_pc2=10
-  local pkg_limit=""
 
-  # Judge if the deeper pkg cstate is supported
-  do_cmd "turbostat --debug -o tc.out sleep 1"
-  pkg_limit=$(grep "pkg-cstate-limit=0" tc.out)
-
-  if [[ -n $pkg_limit ]]; then
-    block_test "The platform does not support deeper pkg cstate."
-  fi
+  require_package_state 2
 
   pkg_cst_ctl=$(rdmsr -a $PKG_CST_CTL 2>/dev/null)
 
@@ -663,15 +860,8 @@ Please check the turbostat tool version or if the BIOS has disabled Pkg cstate."
 runtime_pc6_entry() {
   local pc6_residency=""
   local time_to_enter_pc6=10
-  local pkg_limit=""
 
-  # Judge if the deeper pkg cstate is supported
-  do_cmd "turbostat --debug -o tc.out sleep 1"
-  pkg_limit=$(grep "pkg-cstate-limit=0" tc.out)
-
-  if [[ -n $pkg_limit ]]; then
-    block_test "The platform does not support deeper pkg cstate."
-  fi
+  require_package_state 6
 
   # Read MSR_PKG_CST_CONFIG_CONTROL: 0xe2
   pkg_cst_ctl=$(rdmsr -a $PKG_CST_CTL 2>/dev/null)
@@ -704,15 +894,8 @@ Please check the turbostat tool version or if the BIOS has disabled Pkg cstate."
 
 # Function to check runtime PC6 residency and stability
 runtime_pc6_residency() {
-  local pkg_limit=""
 
-  # Judge if the deeper pkg cstate is supported
-  do_cmd "turbostat --debug -o tc.out sleep 1"
-  pkg_limit=$(grep "pkg-cstate-limit=0" tc.out)
-
-  if [[ -n $pkg_limit ]]; then
-    block_test "The platform does not support deeper pkg cstate."
-  fi
+  require_package_state 6
 
   pkg_cst_ctl=$(rdmsr -a $PKG_CST_CTL 2>/dev/null)
 
@@ -1070,7 +1253,16 @@ core_cstate_test() {
     perf_server_cstat_update cstate_core
     ;;
   verify_server_perf_pkg_cstat_update)
+    # Keep the legacy combined test, but do not require a prohibited PC6.
+    # Use the independent cases for partial package-state validation.
+    require_package_state 6
     perf_server_cstat_update cstate_pkg
+    ;;
+  verify_server_perf_pkg_pc2_update)
+    perf_package_state_update 2
+    ;;
+  verify_server_perf_pkg_pc6_update)
+    perf_package_state_update 6
     ;;
   verify_server_perf_module_cstat_update)
     perf_server_cstat_update cstate_module
@@ -1085,6 +1277,7 @@ core_cstate_test() {
     runtime_pc6_residency
     ;;
   verify_offline_cpu_deepest_pc)
+    require_package_state 6
     offline_cpu_pc 0x3f9
     ;;
   verify_ccstate_res_offline_online)
