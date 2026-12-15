@@ -164,8 +164,8 @@ test_cstate_switch_idle() {
     # Count usage of the stateX of cpuX before enable stateX
     i=0
     while [[ "$i" != "$cpu_num" ]]; do
-      usage_before[$i]=$(cat "$CPU_SYSFS_PATH"/cpu"${i}"/cpuidle/"$state"/usage)
-      [[ -n ${usage_before[$i]} ]] || die "fail to count usage_before of $state of cpu${i}"
+      usage_before[i]=$(cat "$CPU_SYSFS_PATH"/cpu"${i}"/cpuidle/"$state"/usage)
+      [[ -n ${usage_before[i]} ]] || die "fail to count usage_before of $state of cpu${i}"
       i=$(("$i" + 1))
     done
 
@@ -180,15 +180,15 @@ test_cstate_switch_idle() {
     # Count usage of the stateX for cpuX after enable stateX
     i=0
     while [[ "$i" != "$cpu_num" ]]; do
-      usage_after[$i]=$(cat "$CPU_SYSFS_PATH"/cpu"${i}"/cpuidle/"$state"/usage)
-      [[ -n ${usage_after[$i]} ]] || die "fail to count usage_after of $state of cpu${i}"
+      usage_after[i]=$(cat "$CPU_SYSFS_PATH"/cpu"${i}"/cpuidle/"$state"/usage)
+      [[ -n ${usage_after[i]} ]] || die "fail to count usage_after of $state of cpu${i}"
       i=$(("$i" + 1))
     done
 
     # Compare the usage to see if the cpuX enter stateX
     i=0
     while [[ "$i" != "$cpu_num" ]]; do
-      if [[ ${usage_after[${i}]} -gt ${usage_before[${i}]} ]]; then
+      if [[ ${usage_after[i]} -gt ${usage_before[i]} ]]; then
         test_print_trc "cpu${i} enter $state successfully"
       else
         die "cpu${i} fail to enter $state"
