@@ -76,4 +76,3 @@ nonroot_test 1
 
 # Doing snapshot trace check with non root user
 nonroot_test 2
-
