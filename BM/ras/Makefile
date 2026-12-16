@@ -23,6 +23,8 @@ GENERIC_SUBDIRS := $(filter-out rasdaemon,$(SUBDIRS))
 # which requires Python >= 3.10. Override PYTHON to select the interpreter when
 # the default python3 is too old. See README.md ("Building rasdaemon") for the
 # legacy-meson + Python 3.12 distutils caveat.
+# Keep the python3 symlink in the build tree: Meson records its absolute path
+# as a dependency, and a later make install still needs that path to exist.
 PYTHON ?= python3
 
 # Feature flags equivalent to the previous ./configure options.
@@ -40,15 +42,16 @@ $(GENERIC_SUBDIRS):
 rasdaemon:
 	@set -e; \
 	real=$$($(PYTHON) -c 'import sys; sys.exit("ERROR: rasdaemon needs Python >= 3.10; set PYTHON=<py3.10+> (see README.md)") if sys.version_info[:2] < (3,10) else print(sys.executable)'); \
-	tmpbin=$$(mktemp -d); trap 'rm -rf "$$tmpbin"' EXIT; \
-	ln -sf "$$real" "$$tmpbin/python3"; \
+	pybin="$(CURDIR)/rasdaemon/build/.lkvs-python"; \
+	mkdir -p "$$pybin"; \
+	ln -sf "$$real" "$$pybin/python3"; \
 	cd rasdaemon; \
 	if [ -f build/build.ninja ]; then \
-		PATH="$$tmpbin:$$PATH" meson setup build --reconfigure; \
+		PATH="$$pybin:$$PATH" meson setup build --reconfigure; \
 	else \
-		PATH="$$tmpbin:$$PATH" meson setup build $(RASDAEMON_MESON_OPTS); \
+		PATH="$$pybin:$$PATH" meson setup build $(RASDAEMON_MESON_OPTS); \
 	fi; \
-	PATH="$$tmpbin:$$PATH" ninja -C build
+	PATH="$$pybin:$$PATH" ninja -C build
 
 .PHONY: install
 install:
@@ -58,7 +61,7 @@ install:
 ifeq ($(SYSTEM_RASDAEMON),)
 	@# Install rasdaemon systemd service only if distro doesn't provide one
 	@if [ ! -f /usr/lib/systemd/system/rasdaemon.service ]; then \
-		install -D -m 644 rasdaemon/misc/rasdaemon.service /etc/systemd/system/rasdaemon.service; \
+		install -D -m 644 rasdaemon/build/misc/rasdaemon.service /etc/systemd/system/rasdaemon.service; \
 	fi
 	@if [ ! -f /etc/sysconfig/rasdaemon ]; then \
 		install -D -m 644 rasdaemon/misc/rasdaemon.env /etc/sysconfig/rasdaemon 2>/dev/null || \
