@@ -12,7 +12,7 @@ usage() {
   cat <<__EOF
   usage: ./${0##*/} [-t TEST_TYPE][-k KCONFIG or keywrod][-p parm][-h]
   -t  Test type, i.e., kconfig | fms | dmesg | turbostat | module
-  -k  KCONFIG name like CONFIG_XXX or keyword
+  -k  KCONFIG expression like "CONFIG_XXX=y|m" or keyword
   -p  PARM for test
         option for dmesg check
         fms list file for fms check
