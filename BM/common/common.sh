@@ -254,7 +254,6 @@ test_kconfig() {
     return 1
   fi
 
-  # For each expression between '|' separators
   if [[ $(get_kconfig "$name") != "$value" ]]; then
     test_print_trc "$name does not match $value!"
     return 1
@@ -263,23 +262,26 @@ test_kconfig() {
   fi
 }
 
-# Check if at least one kconfig in the list match the given value.
+# Match any listed Kconfig option against any allowed value.
 # Arguments:
-#   $1: Kernel config option name
-#   $2: Kernel config option value
+#   $1: Kernel config names separated by '|'
+#   $2: Allowed values separated by '|'
 # Returns:
 #   0: match
 #   1: not match
 test_any_kconfig_match() {
-  local names=$1
-  local value=$2
-  local name=""
+  local name value
+  local -a names values
 
-  for name in $(echo "$names" | tr '|' ' '); do
-    test_kconfig "$value" "$name" && return 0
+  IFS='|' read -r -a names <<< "$1"
+  IFS='|' read -r -a values <<< "$2"
+  for name in "${names[@]}"; do
+    for value in "${values[@]}"; do
+      test_kconfig "$value" "$name" && return 0
+    done
   done
 
-  test_print_err "None of $names matches value $value"
+  test_print_err "None of $1 matches value $2"
 
   return 1
 }
