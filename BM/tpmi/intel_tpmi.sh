@@ -10,7 +10,7 @@
 cd "$(dirname "$0")" 2>/dev/null || exit 1
 source ../.env
 
-TPMI_DRIVER_PATH="/sys/module/intel_vsec_tpmi/drivers/auxiliary"
+TPMI_DRIVER_PATH="/sys/bus/auxiliary/drivers/intel_vsec_tpmi"
 TPMI_DEBUGFS_PATH="/sys/kernel/debug"
 
 : "${CASE_NAME:=""}"
@@ -80,8 +80,9 @@ tpmi_driver_lifecycle() {
   test_print_trc "Validate TPMI driver lifecycle"
 
   # Check prerequisites before changing module state.
-  is_kmodule_builtin intel_vsec_tpmi &&
+  if [[ $(get_kconfig CONFIG_INTEL_TPMI) == y ]] || is_kmodule_builtin intel_vsec_tpmi; then
     na_test "intel_vsec_tpmi is built into the kernel"
+  fi
 
   [[ -d /sys/module/intel_vsec_tpmi ]] ||
     block_test "intel_vsec_tpmi is not loaded"
@@ -141,7 +142,7 @@ tpmi_driver_lifecycle() {
   done
 
   # Verify that TPMI interfaces disappear after driver removal.
-  [[ ! -d "$TPMI_DRIVER_PATH":intel_vsec_tpmi ]] ||
+  [[ ! -d "$TPMI_DRIVER_PATH" ]] ||
     die "TPMI driver sysfs interface still exists"
 
   for debugfs_dir in "$TPMI_DEBUGFS_PATH"/tpmi-*; do
@@ -185,7 +186,7 @@ tpmi_driver_lifecycle() {
     die "Failed to restore original TPMI module state"
 
   # Verify recovery of the TPMI driver interface.
-  [[ -d "$TPMI_DRIVER_PATH":intel_vsec_tpmi ]] ||
+  [[ -d "$TPMI_DRIVER_PATH" ]] ||
     die "TPMI driver sysfs interface is not restored"
 
   # Verify recovery of all original debugfs instances.
@@ -211,10 +212,10 @@ tpmi_driver_lifecycle() {
 tpmi_driver_interface() {
   test_print_trc "Check intel_vsec_tpmi driver interface:"
 
-  [[ -d "$TPMI_DRIVER_PATH":intel_vsec_tpmi ]] ||
+  [[ -d "$TPMI_DRIVER_PATH" ]] ||
     die "intel_vsec_tpmi driver SYSFS does not exist!"
 
-  lines=$(ls "$TPMI_DRIVER_PATH":intel_vsec_tpmi 2>&1)
+  lines=$(ls "$TPMI_DRIVER_PATH" 2>&1)
   for line in $lines; do
     test_print_trc "$line"
   done
