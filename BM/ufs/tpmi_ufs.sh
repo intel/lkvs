@@ -270,64 +270,103 @@ the max test freq $init_min khz"
   done
 }
 
-min_max_dynamic() {
-  local test_freq
+# Limit the cleanup traps to a single cluster. The target is always inside
+# the saved range, so lowering min before restoring max is safe.
+ufs_check_dynamic_target() (
+  local dir=$1 target=$2 saved_min=$3 saved_max=$4 workers=$5
+  local pid="" actual
 
-  # Test Uncore freq is based on per die, this function is to set test freq to
-  # current_freq_khz value + 100000 khz
-  [[ -d "$UFS_SYSFS_PATH" ]] || die "$UFS_SYSFS_PATH does not exist"
-  per_die_num=$(ls "$UFS_SYSFS_PATH" | grep -c uncore)
-  test_print_trc "Uncore number: $per_die_num"
-  [[ "$per_die_num" = 0 ]] && block_test "Uncore number is 0"
-  for ((i = 1; i <= per_die_num; i++)); do
-    per_die=$(ls "$UFS_SYSFS_PATH" | grep uncore | sed -n "$i,1p")
-
-    # Test freq will be default current_freq + 100 Mhz
-    default_current_freq=$(cat $UFS_SYSFS_PATH/"$per_die"/current_freq_khz)
-    [[ -n "$default_current_freq" ]] || block_test "current_freq_khz is not available."
-    test_freq=$(("$default_current_freq" + 100000))
-    test_print_trc "Test frequency is: $test_freq khz"
-    # Save default init min and init max freq value
-    default_min=$(cat $UFS_SYSFS_PATH/"$per_die"/min_freq_khz)
-    default_max=$(cat $UFS_SYSFS_PATH/"$per_die"/max_freq_khz)
-    # Set min freq and max to test freq
-    do_cmd "echo $test_freq > $UFS_SYSFS_PATH/$per_die/min_freq_khz"
-    do_cmd "echo $test_freq > $UFS_SYSFS_PATH/$per_die/max_freq_khz"
-    test_print_trc "Test $per_die Uncore freq: Set min_freq_khz and max_freq_khz \
-equals to current_freq_khz + 100000 khz"
-    do_cmd "grep . $UFS_SYSFS_PATH/$per_die/*"
-
-    # Run memory stress using stress tool
-    mem_avail=$(grep MemAvailable /proc/meminfo | awk -F " " '{print $2}')
-    mem_test=$(echo "$mem_avail"/20000000 | bc)
-    test_print_trc "Will run memory stress with $mem_test vm workers for $per_die"
-    do_cmd "stress --vm $mem_test --vm-bytes 1024M -t 90 &"
-    stress_pid=$!
-
-    sleep 30
-    # Get uncore current_freq_khz after mem stress running 30 seconds
-    current_freq=$(cat $UFS_SYSFS_PATH/"$per_die"/current_freq_khz)
-    test_print_trc "$per_die current freq is: $current_freq khz"
-
-    sleep 5
-    # Kill stress threads
-    [ -n "$stress_pid" ] && do_cmd "kill -9 $stress_pid"
-
-    # Recover the min_freq_khz and max_freq_khz
-    test_print_trc "Recover $per_die default min_freq_khz and max_freq_khz values:"
-    do_cmd "echo $default_min > $UFS_SYSFS_PATH/$per_die/min_freq_khz"
-    do_cmd "echo $default_max > $UFS_SYSFS_PATH/$per_die/max_freq_khz"
-    do_cmd "grep . $UFS_SYSFS_PATH/$per_die/*"
-
-    # Uncore Current freq should equal to the test freq
-    if [ "$current_freq" -eq "$test_freq" ]; then
-      test_print_trc "$per_die shows Uncore current freq $current_freq equals to \
-min and max test freq $test_freq khz"
-    else
-      die "$per_die shows Uncore current freq $current_freq is beyond \
-min and max test freq $test_freq khz"
+  restore_dynamic_limits() {
+    local rc=$1
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [[ -n "$pid" ]]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
     fi
+    echo "$saved_min" > "$dir/min_freq_khz" || rc=1
+    echo "$saved_max" > "$dir/max_freq_khz" || rc=1
+    if [[ $(< "$dir/min_freq_khz") != "$saved_min" ||
+          $(< "$dir/max_freq_khz") != "$saved_max" ]]; then
+      test_print_err "Failed to restore $dir limits to $saved_min-$saved_max kHz"
+      exit 1
+    fi
+    test_print_trc "Restored ${dir##*/} limits to $saved_min-$saved_max kHz"
+    exit "$rc"
+  }
+
+  trap 'restore_dynamic_limits "$?"' EXIT
+  trap 'exit 1' HUP INT TERM
+  echo "$target" > "$dir/min_freq_khz" || exit 1
+  echo "$target" > "$dir/max_freq_khz" || exit 1
+  if [[ $(< "$dir/min_freq_khz") != "$target" ||
+        $(< "$dir/max_freq_khz") != "$target" ]]; then
+    test_print_err "Failed to set both limits to $target kHz on ${dir##*/}"
+    exit 1
+  fi
+
+  stress --vm "$workers" --vm-bytes 1024M -t 35 &
+  pid=$!
+  sleep 30 || exit 1
+  kill -0 "$pid" 2>/dev/null || {
+    test_print_err "Memory stress exited before frequency sampling"
+    exit 1
+  }
+  read -r actual < "$dir/current_freq_khz" || exit 1
+  test_print_trc "${dir##*/}: measured $actual kHz, expected $target kHz"
+  wait "$pid" || exit 1
+  pid=""
+  [[ $actual == "$target" ]] || exit 1
+  restore_dynamic_limits 0
+)
+
+min_max_dynamic() {
+  local dir attr value current low high target mem_avail workers
+  local step=100000 tested=0 found=0
+  local -A freq=()
+
+  mem_avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  [[ $mem_avail =~ ^[0-9]+$ ]] || block_test "MemAvailable is unavailable"
+  workers=$((mem_avail / 20000000))
+  (( workers > 0 )) || block_test "Insufficient available memory for one VM worker"
+
+  for dir in "$UFS_SYSFS_PATH"/uncore[0-9]*; do
+    [[ -d "$dir" ]] || continue
+    found=1
+    for attr in initial_min initial_max min max current; do
+      read -r value < "$dir/${attr}_freq_khz" ||
+        block_test "Cannot read $dir/${attr}_freq_khz"
+      [[ $value =~ ^[0-9]+$ ]] || die "Invalid ${attr}_freq_khz on $dir: $value"
+      freq[$attr]=$value
+    done
+
+    # Respect both the initial limits and the configured range.
+    current=${freq[current]}
+    low=${freq[initial_min]}
+    high=${freq[initial_max]}
+    (( low > 0 && low <= high && freq[min] <= freq[max] )) ||
+      die "Invalid UFS frequency limits on $dir"
+    (( freq[min] > low )) && low=${freq[min]}
+    (( freq[max] < high )) && high=${freq[max]}
+    (( low <= high )) || die "Configured and initial UFS limits do not overlap on $dir"
+    if (( current + step <= high && current + step >= low )); then
+      target=$((current + step))
+    elif (( current - step >= low && current - step <= high )); then
+      target=$((current - step))
+    else
+      test_print_trc "Skip ${dir##*/}: no 100 MHz step from $current within $low-$high kHz"
+      continue
+    fi
+
+    test_print_trc "${dir##*/}: $current -> $target kHz, range $low-$high kHz"
+    ufs_check_dynamic_target "$dir" "$target" "${freq[min]}" "${freq[max]}" "$workers" ||
+      die "Dynamic UFS frequency validation failed on ${dir##*/}"
+    tested=$((tested + 1))
   done
+
+  (( found )) || block_test "No UFS clusters found"
+  (( tested )) || na_test "No UFS cluster supports a 100 MHz transition in the configured range"
+  test_print_trc "Validated dynamic frequency on $tested UFS clusters"
 }
 
 pkg_max_min_freq_change() {
