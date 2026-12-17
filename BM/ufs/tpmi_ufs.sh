@@ -64,30 +64,62 @@ ufs_unbind_bind() {
 }
 
 ufs_device_per_package() {
-  local ufs_device
+  local dev parent pci pfs cluster pkg cpu_packages
+  local devices=0
+  local -A covered=() bound=()
 
-  test_print_trc "Check TPMI_UFS device:"
-
-  [[ -d "$UFS_DEVICE_PATH" ]] ||
-    die "TPMI auxiliary device does not exist!"
-
-  ufs_device=$(ls "$UFS_DEVICE_PATH" | grep -c "intel_vsec.tpmi-uncore" 2>&1)
-  test_print_trc "TPMI_UFS device number: $ufs_device"
-  pkg_num=$(lscpu | grep Socket | awk -F ":" '{print $2}' 2>&1)
-  test_print_trc "Package number: $pkg_num"
-
-  if [ "$ufs_device" -eq "$pkg_num" ]; then
-    test_print_trc "TPMI_UFS device number is aligned with Package number."
-  else
-    die "TPMI_UFS device instance number is not aligned with Package number."
-  fi
-
-  test_print_trc "Print TPMI_UFS driver interface and device list:"
-  lines=$(grep . "$UFS_DEVICE_PATH"/intel_vsec.tpmi-uncore.*/* 2>&1 |
-    grep -v "Is a directory" | grep -v "Permission denied")
-  for line in $lines; do
-    test_print_trc "$line"
+  # A socket can expose multiple TPMI PCI functions. Check each auxiliary
+  # device against its own parent and the UFS driver, not the socket count.
+  for dev in "$UFS_DEVICE_PATH"/intel_vsec.tpmi-uncore.*; do
+    [[ -d "$dev" ]] || continue
+    [[ "$dev/driver" -ef "$UFS_DRIVER_PATH" ]] ||
+      die "${dev##*/} is not bound to the TPMI UFS driver"
+    parent=$(readlink -f "$dev/..") || die "Cannot resolve parent of $dev"
+    [[ ${parent##*/} == intel_vsec.tpmi.* && "$parent" -ef "$UFS_DEVICE_PATH/${parent##*/}" ]] ||
+      die "Invalid TPMI parent for $dev"
+    bound[$parent]=1
+    devices=$((devices + 1))
+    test_print_trc "${dev##*/} bound under $parent"
   done
+  (( devices )) || die "No TPMI UFS auxiliary devices found"
+
+  # When debugfs is available, also catch a missing child on a second
+  # TPMI function in the same package. Do not require debugfs for UFS.
+  for dev in "$UFS_DEVICE_PATH"/intel_vsec.tpmi.*; do
+    [[ -d "$dev" ]] || continue
+    parent=$(readlink -f "$dev") || die "Cannot resolve $dev"
+    [[ -z ${bound[$parent]} ]] || continue
+    pci=${parent%/*}
+    pfs="/sys/kernel/debug/tpmi-${pci##*/}/pfs_dump"
+    [[ -r "$pfs" ]] || continue
+    if awk '
+      $1 == "tpmi_id" {
+        for (i = 1; i <= NF; i++)
+          if ($i == "disabled") disabled = i
+      }
+      tolower($1) == "0x02" && disabled && $disabled == "N" { enabled = 1 }
+      END { exit !enabled }
+    ' "$pfs"; then
+      die "Missing UFS auxiliary device under $parent"
+    fi
+  done
+
+  # Verify coverage by physical package ID, including sparse CPU topologies.
+  for cluster in "$UFS_SYSFS_PATH"/uncore[0-9]*; do
+    [[ -d "$cluster" ]] || continue
+    read -r pkg < "$cluster/package_id" || die "Cannot read $cluster/package_id"
+    [[ $pkg =~ ^[0-9]+$ ]] || die "Invalid package ID for $cluster"
+    covered[$pkg]=1
+  done
+  cpu_packages=$(LC_ALL=C lscpu --parse=SOCKET --physical) ||
+    block_test "Cannot enumerate physical CPU packages"
+  cpu_packages=$(grep -E '^[0-9]+$' <<< "$cpu_packages" | sort -nu)
+  [[ -n "$cpu_packages" ]] || block_test "No physical CPU packages reported"
+  for pkg in $cpu_packages; do
+    [[ -n ${covered[$pkg]} ]] || die "No UFS cluster for CPU package $pkg"
+    test_print_trc "Verified UFS coverage for CPU package $pkg"
+  done
+  test_print_trc "Verified $devices bound TPMI UFS devices"
 }
 
 ufs_sysfs_attr() {
