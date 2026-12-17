@@ -586,58 +586,132 @@ tpmi_id_mem_value_read() {
   test_print_trc "TPMI ID 0x$id: basic register read smoke test passed"
 }
 
-mem_write_read() {
-  local dev_name=""
-  local mem_ori=""
-  local mem_aft=""
+# Extract one DWORD at an exact byte offset within the requested instance.
+ufs_read_word() {
+  local file=$1 instance=$2 offset=$3
+  local row
 
-  get_vsec_oobmsm_device
+  printf -v row '%08x:' "$((offset & ~31))"
+  awk -v id="$instance" -v row="$row" -v col="$((2 + (offset % 32) / 4))" '
+    /^TPMI Instance:/ { active = ($2 == "Instance:" id) }
+    active && tolower($1) == row {
+      if (++matches != 1 || length($col) != 8 || $col !~ /^[[:xdigit:]]+$/)
+        exit 1
+      print tolower($col)
+    }
+    END { if (matches != 1) exit 1 }
+  ' "$file"
+}
 
-  test_print_trc "Check mem_write and mem_dump:"
-  for ((i = 1; i <= dev_lines; i++)); do
-    dev_name=$(lspci -d 8086:09a7 | awk -F " " '{print $1}' | sed -n "$i, 1p")
-    if [[ -n "$dev_name" ]]; then
-      test_print_trc "Choose tpmi-id-02 UFS feature to check mem_write and mem_dump for device $dev_name:"
-      mem_ori=$(cat $TPMI_DEBUGFS_PATH/tpmi-0000:"$dev_name"/tpmi-id-02/mem_dump | grep "00000020" | head -1 | awk '{print $2}')
-      test_print_trc "The tpmi-id-02 feature instance 0 mem original value at 0x0020 is: $mem_ori"
-      test_print_trc "Will write 0x1234 to tpmi-id-02 UFS feature instance 0 with mem address 0x0020"
-      do_cmd "echo 0,0x20,0x1234 > $TPMI_DEBUGFS_PATH/tpmi-0000:$dev_name/tpmi-id-02/mem_write"
+# Run in a subshell so the cleanup traps are scoped to this write only.
+ufs_test_write() (
+  local dir=$1 instance=$2 offset=$3 original=$4 target=$5
+  local actual
 
-      test_print_trc "Confirm if mem_write successful:"
-      mem_aft=$(cat $TPMI_DEBUGFS_PATH/tpmi-0000:"$dev_name"/tpmi-id-02/mem_dump | grep "00000020" | head -1 | awk '{print $2}')
-      test_print_trc "The tpmi-id-02 UFS feature mem value after writing 0x1234 at 0x0020 is: $mem_aft"
-      if [[ "$mem_aft" == 00001234 ]]; then
-        test_print_trc "mem_write is successful."
-      else
-        die "mem_dump is not expected after mem_write: $mem_aft"
-      fi
-
-      test_print_trc "Recover mem_dump to the original value:"
-      do_cmd "echo 0,0x20,0x$mem_ori > $TPMI_DEBUGFS_PATH/tpmi-0000:$dev_name/tpmi-id-02/mem_write"
-
-    else
-      dev_name=$(lspci -d 8086:09a1 | awk -F " " '{print $1}' | sed -n "$i, 1p")
-
-      test_print_trc "Choose tpmi-id-02 UFS feature to check mem_write and mem_dump for device $dev_name:"
-      mem_ori=$(cat $TPMI_DEBUGFS_PATH/tpmi-"$dev_name"/tpmi-id-02/mem_dump | grep "00000020" | head -1 | awk '{print $2}')
-      test_print_trc "The tpmi-id-02 feature instance 0 mem original value at 0x0020 is: $mem_ori"
-      test_print_trc "Will write 0x1234 to tpmi-id-02 UFS feature instance 0 with mem address 0x0020"
-      do_cmd "echo 0,0x20,0x1234 > $TPMI_DEBUGFS_PATH/tpmi-$dev_name/tpmi-id-02/mem_write"
-
-      test_print_trc "Confirm if mem_write successful:"
-      mem_aft=$(cat $TPMI_DEBUGFS_PATH/tpmi-"$dev_name"/tpmi-id-02/mem_dump | grep "00000020" | head -1 | awk '{print $2}')
-      test_print_trc "The tpmi-id-02 UFS feature mem value after writing 0x1234 at 0x0020 is: $mem_aft"
-      if [[ "$mem_aft" == 00001234 ]]; then
-        test_print_trc "mem_write is successful."
-      else
-        die "mem_dump is not expected after mem_write: $mem_aft"
-      fi
-
-      test_print_trc "Recover mem_dump to the original value:"
-      do_cmd "echo 0,0x20,0x$mem_ori > $TPMI_DEBUGFS_PATH/tpmi-$dev_name/tpmi-id-02/mem_write"
-
+  ufs_restore_control() {
+    local rc=$1
+    exec >&2
+    trap - EXIT
+    trap '' HUP INT TERM
+    if ! printf '%s,0x%x,0x%s\n' "$instance" "$offset" "$original" > "$dir/mem_write" ||
+      ! actual=$(ufs_read_word "$dir/mem_dump" "$instance" "$offset") ||
+      [[ $actual != "$original" ]]; then
+      test_print_err "Failed to restore $dir instance $instance offset $offset to $original"
+      exit 1
     fi
+    test_print_trc "Restored and verified original UFS control $original"
+    exit "$rc"
+  }
+
+  test_print_trc "$dir instance $instance control offset $offset: $original -> $target"
+  actual=$(ufs_read_word "$dir/mem_dump" "$instance" "$offset") || exit 1
+  [[ $actual == "$original" ]] || exit 1
+  trap 'ufs_restore_control "$?"' EXIT
+  trap 'exit 1' HUP INT TERM
+  printf '%s,0x%x,0x%s\n' "$instance" "$offset" "$target" > "$dir/mem_write" || exit 1
+  actual=$(ufs_read_word "$dir/mem_dump" "$instance" "$offset") || exit 1
+  if [[ $actual != "$target" ]]; then
+    test_print_err "UFS control readback $actual, expected $target"
+    exit 1
+  fi
+  ufs_restore_control 0
+)
+
+mem_write_read() {
+  local aux_dev dev_path dev_name base dir status entries size disabled rb wb
+  local instance header offsets offset original min_ratio max_ratio target
+  local tested=0 found=0
+
+  for aux_dev in /sys/bus/auxiliary/devices/intel_vsec.tpmi.*; do
+    [[ -d "$aux_dev" ]] || continue
+    found=1
+    [[ -L "$aux_dev/driver" ]] || die "Unbound TPMI device: $aux_dev"
+    dev_path=$(readlink -f "$aux_dev") || die "Cannot resolve $aux_dev"
+    dev_name=$(basename "$(dirname "$dev_path")")
+    base="$TPMI_DEBUGFS_PATH/tpmi-$dev_name"
+    dir="$base/tpmi-id-02"
+
+    [[ -r "$base/pfs_dump" ]] || block_test "Missing PFS dump for $dev_name"
+    status=$(awk '
+      $1 == "tpmi_id" { for (i = 1; i <= NF; i++) col[$i] = i }
+      tolower($1) == "0x02" {
+        if (!col["entries"] || !col["size"] || !col["disabled"] ||
+            !col["read_blocked"] || !col["write_blocked"]) exit 1
+        print $col["entries"], $col["size"], $col["disabled"],
+              $col["read_blocked"], $col["write_blocked"]
+        count++
+      }
+      END { if (count != 1) exit 1 }
+    ' "$base/pfs_dump") || die "Invalid UFS PFS entry on $dev_name"
+    read -r entries size disabled rb wb <<< "$status"
+    [[ $entries =~ ^0x[[:xdigit:]]+$ && $size =~ ^0x[[:xdigit:]]+$ &&
+      $disabled$rb$wb =~ ^[YN]{3}$ ]] || block_test "Unknown UFS PFS status: $status"
+    if [[ $disabled$rb$wb != NNN ]]; then
+      test_print_trc "Skip $dev_name: disabled=$disabled read_blocked=$rb write_blocked=$wb"
+      continue
+    fi
+    [[ -r "$dir/mem_dump" && -w "$dir/mem_write" ]] ||
+      block_test "UFS debugfs access unavailable: $dir"
+
+    # Match the UFS driver: skip invalid versions and empty cluster masks.
+    for ((instance = 0; instance < entries; instance++)); do
+      header=$(ufs_read_word "$dir/mem_dump" "$instance" 0) ||
+        die "Missing UFS header on $dev_name instance $instance"
+      if (( (16#$header & 255) == 255 || !(16#$header & 0xff00) )); then
+        test_print_trc "Skip $dev_name instance $instance: UFS header $header"
+        continue
+      fi
+      (( (16#$header & 0xe0) == 0 )) || block_test "Unsupported UFS version: $header"
+
+      # The first cluster offset is in QWORDs. Control follows status.
+      offsets=$(ufs_read_word "$dir/mem_dump" "$instance" 8) ||
+        die "Missing UFS cluster offsets on $dev_name instance $instance"
+      offset=$(( (16#$offsets & 255) * 8 + 8 ))
+      (( offset >= 24 && offset + 8 <= size * 4 )) ||
+        die "Invalid UFS control offset $offset on $dev_name instance $instance"
+      original=$(ufs_read_word "$dir/mem_dump" "$instance" "$offset") ||
+        die "Cannot read UFS control on $dev_name instance $instance"
+      [[ $original != ffffffff ]] || die "Invalid UFS control on $dev_name instance $instance"
+
+      # Lower only MAX_RATIO [14:8] by one step, keeping it >= MIN_RATIO [21:15].
+      min_ratio=$(( (16#$original >> 15) & 127 ))
+      max_ratio=$(( (16#$original >> 8) & 127 ))
+      if (( max_ratio <= min_ratio || max_ratio <= 1 )); then
+        test_print_trc "Skip $dev_name instance $instance: no lower ratio available"
+        continue
+      fi
+      printf -v target '%08x' "$((16#$original - 256))"
+      ufs_test_write "$dir" "$instance" "$offset" "$original" "$target" ||
+        die "UFS mem_write validation failed on $dev_name instance $instance"
+      tested=$((tested + 1))
+      break
+    done
+    (( instance < entries )) || block_test "No usable UFS instance on $dev_name"
   done
+
+  (( found )) || block_test "No TPMI auxiliary devices detected"
+  (( tested )) || na_test "UFS register access blocked on all devices"
+  test_print_trc "Validated UFS mem_write on $tested TPMI devices"
 }
 
 dmesg_check() {
