@@ -484,12 +484,10 @@ set_specific_cpu_on_off() {
 
   if [[ "$on_off" == "1" || "$on_off" == "0" ]]; then
     test_print_trc "echo $on_off > ${CPU_SYSFS_FOLDER}/cpu${cpu_num}/online"
-    echo "$on_off" >"$CPU_SYSFS_FOLDER"/cpu"$cpu_num"/online
-    ret=$?
-    [[ "$ret" -eq 0 ]] || {
-      test_print_err "Failed to set cpu$cpu_num to $on_off, ret:$ret not 0"
-      return $ret
-    }
+    if ! echo "$on_off" >"$CPU_SYSFS_FOLDER"/cpu"$cpu_num"/online; then
+      test_print_err "Failed to set cpu$cpu_num to $on_off"
+      return 1
+    fi
     cpu_state=$(cat "$CPU_SYSFS_FOLDER"/cpu"$cpu_num"/online)
     if [[ "$cpu_state" != "$on_off" ]]; then
       test_print_err "Failed to set cpu$cpu_num to $on_off, cpu state:$cpu_state"
@@ -668,21 +666,17 @@ check_turbostat_ver() {
 
 # Check module existence. If not, try to load module
 # Arguments: $1 module name
-# Output: 0 for module exists or loaded succss; 1 for module loaded failure
+# Return 0 if the module is loaded, otherwise block the test.
 check_module() {
   local module_name=$1
 
   module_exist=$(lsmod | grep -w "$module_name")
   if [[ -n "$module_exist" ]]; then
     test_print_trc "Module $module_name is already loaded"
+  elif modprobe "$module_name"; then
+    test_print_trc "Module $module_name is loaded"
   else
-    modprobe $module_name
-    if [ $? -eq 0 ]; then
-      test_print_trc "Module $module_name is loaded"
-    else
-      block_test "Module $module_name cannot be loaded"
-      return 1
-    fi
+    block_test "Module $module_name cannot be loaded"
   fi
 
   return 0
