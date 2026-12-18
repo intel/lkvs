@@ -44,7 +44,6 @@ telem_sysfs_common_test() {
 }
 
 telem_data_test() {
-  offset=$1
   tel_bin="telemetry_tests"
   ids=$(ls $SYSFS_PATH | grep telem)
   [[ -z $ids ]] && die "No telemetry device found!"
@@ -52,9 +51,8 @@ telem_data_test() {
   for id in $ids; do
     test_print_trc "id=$id!"
     size=$(cat "$SYSFS_PATH"/"$id"/size)
-    size=$((size - 1))
     do_cmd "ls $SYSFS_PATH/$id/telem"
-    do_cmd "$tel_bin 1 $SYSFS_PATH/$id/telem $size $offset"
+    do_cmd "$tel_bin 1 $SYSFS_PATH/$id/telem $size"
   done
 }
 
@@ -96,7 +94,7 @@ telemetry_test() {
     telem_sysfs_common_test
     ;;
   telem_data)
-    telem_data_test 0
+    telem_data_test
     ;;
   pci)
     pci_test

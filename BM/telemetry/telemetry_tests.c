@@ -8,16 +8,22 @@
  * This test will check if telemetry is working.
  */
 
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <sys/ioctl.h>
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
 
-#define SAMPLE_SIZE 8
+enum read_status {
+	READ_ERROR = -1,
+	READ_COMPLETE,
+	READ_EOF,
+};
+
+typedef ssize_t (*read_func_t)(int, void *, size_t);
 
 void print_bin(uint8_t n)
 {
@@ -28,32 +34,77 @@ void print_bin(uint8_t n)
 		printf("%d", (n & (1 << i))  != 0);
 }
 
-int telem_test(char *telem_dev, int size, int idx)
+static int parse_size(const char *arg, size_t *size)
 {
-	int offset = idx * getpagesize();
-	char *ptr;
+	char *end;
+	unsigned long long value;
+
+	if (!arg || arg[0] < '0' || arg[0] > '9')
+		return -1;
+
+	errno = 0;
+	value = strtoull(arg, &end, 10);
+	if (errno == ERANGE || *end != '\0' || value == 0 ||
+	    value > (unsigned long long)SSIZE_MAX)
+		return -1;
+
+	*size = (size_t)value;
+	return 0;
+}
+
+static int read_full(int fd, void *buffer, size_t size, read_func_t read_func)
+{
+	size_t bytes_read = 0;
+
+	while (bytes_read < size) {
+		ssize_t result = read_func(fd, (uint8_t *)buffer + bytes_read,
+					   size - bytes_read);
+
+		if (result > 0) {
+			bytes_read += (size_t)result;
+			continue;
+		}
+		if (result == 0)
+			return READ_EOF;
+		if (errno == EINTR)
+			continue;
+		return READ_ERROR;
+	}
+
+	return READ_COMPLETE;
+}
+
+int telem_test(const char *telem_dev, size_t size)
+{
+	uint8_t *ptr;
 	int fd;
-	int i = 0;
+	int status;
 
 	fd = open(telem_dev, O_RDONLY);
 	if (fd == -1) {
 		printf("open telem device failure with %s!\n", telem_dev);
 		return -1;
 	}
-	ptr = (char *)malloc(SAMPLE_SIZE * size * sizeof(char));
+	ptr = malloc(size);
 	if (!ptr) {
 		printf("malloc failure\n");
 		close(fd);
 		return -1;
 	}
-	if (read(fd, ptr, SAMPLE_SIZE * size) != SAMPLE_SIZE * size) {
-		printf("read telem device %s failure!\n", telem_dev);
+	status = read_full(fd, ptr, size, read);
+	if (status != READ_COMPLETE) {
+		if (status == READ_EOF)
+			printf("unexpected EOF reading telem device %s!\n",
+			       telem_dev);
+		else
+			printf("read telem device %s failure: %s\n",
+			       telem_dev, strerror(errno));
 		free(ptr);
 		close(fd);
 		return -1;
 	}
-	for (i = size; i >= 0; i--) {
-		printf("telem value 0x%x= ", i);
+	for (size_t i = size; i-- > 0;) {
+		printf("telem value 0x%zx= ", i);
 		print_bin(ptr[i]);
 		printf("\n");
 	}
@@ -66,25 +117,27 @@ int main(int argc, char *argv[])
 {
 	int result = 2;
 	int cmd;
-	char *dev;
-	int size, idx;
+	const char *dev;
+	size_t size;
 
-	if (argc != 5) {
+	if (argc != 4) {
 		fprintf(stderr,
-			"Usage: %s <cmd> <dev> <size> <idx>\n",
+			"Usage: %s <cmd> <dev> <size>\n",
 			argv[0]);
 		return 2;
 	}
 
 	cmd = atoi(argv[1]);
 	dev = argv[2];
-	size = atoi(argv[3]);
-	idx = atoi(argv[4]);
-	printf("cmd = %d, dev = %s, size = %d, idx = %d\n", cmd, dev, size, idx);
+	if (parse_size(argv[3], &size) != 0) {
+		fprintf(stderr, "Invalid telemetry size: %s\n", argv[3]);
+		return 2;
+	}
+	printf("cmd = %d, dev = %s, size = %zu\n", cmd, dev, size);
 
 	switch (cmd) {
 	case 1:
-		result = telem_test(dev, size, idx);
+		result = telem_test(dev, size);
 		break;
 	default:
 		printf("Command is not correct!\n");
