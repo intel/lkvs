@@ -630,9 +630,9 @@ perf_server_cstat_update() {
   fi
 }
 
-# Discover online package IDs independently of the perf output.
+# Discover online package IDs or package-die pairs independently of perf.
 server_package_ids() {
-  local cpu pkg online
+  local cpu pkg online die
   for cpu in "$CPU_SYSFS_PATH"/cpu[0-9]*; do
     [[ -d "$cpu" ]] || return 1
     if [[ -f "$cpu/online" ]]; then
@@ -642,7 +642,13 @@ server_package_ids() {
     fi
     pkg=$(cat "$cpu/topology/physical_package_id") || return 1
     [[ $pkg =~ ^[0-9]+$ ]] || return 1
-    printf '%s\n' "$pkg"
+    if [[ ${1:-} == die ]]; then
+      read -r die < "$cpu/topology/die_id" || return 1
+      [[ $die =~ ^[0-9]+$ ]] || return 1
+      printf '%s-D%s\n' "$pkg" "$die"
+    else
+      printf '%s\n' "$pkg"
+    fi
   done
 }
 
@@ -794,44 +800,52 @@ require_package_state() {
   esac
 }
 
-# Validate exactly one numeric count per expected socket and event.
-# Malformed or incomplete measurements take precedence over zero counts.
+# Require one complete sample per online socket or die. Report missing
+# measurements before deciding whether a valid counter stayed at zero.
 check_package_perf_counts() {
-  local output=$1 packages=$2 event=$3
-  local socket instances count name rest pkg zero=0
+  local output=$1 ids=$2 event=$3
+  local unit instances count name rest id zero=0
   local -A expected=() seen=()
-  while IFS= read -r pkg; do
-    expected["S$pkg"]=1
-  done <<< "$packages"
-  while read -r socket instances count name rest; do
-    [[ $socket =~ ^S[0-9]+$ ]] || continue
-    if [[ -z ${expected[$socket]+x} || -n ${seen[$socket]+x} ||
-          ! $instances =~ ^[1-9][0-9]*$ || ! $count =~ ^[0-9]+$ ||
+  while IFS= read -r id; do
+    expected["S$id"]=1
+  done <<< "$ids"
+  while read -r unit instances count name rest; do
+    [[ $unit =~ ^S[0-9] ]] || continue
+    if [[ ! $unit =~ ^S[0-9]+(-D[0-9]+)?$ || -z ${expected[$unit]+x} ||
+          -n ${seen[$unit]+x} || ! $instances =~ ^[1-9][0-9]*$ ||
+          ( $event == cstate_die/* && $instances != 1 ) || ! $count =~ ^[0-9]+$ ||
           $name != "$event" ]]; then
-      block_test "Invalid package perf sample: $socket $instances $count $name $rest"
+      block_test "Invalid perf sample: $unit $instances $count $name $rest"
     fi
-    seen[$socket]=1
-    test_print_trc "$socket $event counter: $count"
+    seen[$unit]=1
+    test_print_trc "$unit $event counter: $count"
     [[ $count =~ ^0+$ ]] && zero=1
   done <<< "$output"
-  [[ ${#seen[@]} -eq ${#expected[@]} ]] || block_test "Missing package perf samples for $event"
-  test_print_trc "$event: ${#seen[@]}/${#expected[@]} valid package samples"
-  [[ $zero == 0 ]] || die "$event has zero counter on at least one package"
+  [[ ${#seen[@]} -eq ${#expected[@]} ]] || block_test "Missing perf samples for $event"
+  test_print_trc "$event: ${#seen[@]}/${#expected[@]} valid samples"
+  [[ $zero == 0 ]] || die "$event has at least one zero counter"
 }
 
 perf_package_state_update() {
-  local target=$1 event="cstate_pkg/c$1-residency/" packages output
-  local pmu=/sys/bus/event_source/devices/cstate_pkg
+  local target=$1 pmu scope ids event output
+  local root=/sys/bus/event_source/devices
   require_package_state "$target"
-  [[ -r "$pmu/events/c$target-residency" ]] ||
-    block_test "Package PMU event $event is unavailable"
-  packages=$(server_package_ids) || block_test "Cannot discover online packages"
-  packages=$(printf '%s\n' "$packages" | sort -un)
-  [[ -n $packages ]] || block_test "No online packages found"
-  output=$(LC_ALL=C perf stat -a --per-socket --no-big-num -e "$event" sleep 20 2>&1) ||
+  if [[ -r "$root/cstate_pkg/events/c$target-residency" ]]; then
+    pmu=cstate_pkg
+    scope=socket
+  elif [[ -r "$root/cstate_die/events/c$target-residency" ]]; then
+    pmu=cstate_die
+    scope=die
+  else
+    block_test "No package or die PMU event for C$target residency"
+  fi
+  ids=$(server_package_ids "$scope") || block_test "Cannot discover online $scope IDs"
+  [[ -n $ids ]] || block_test "No online $scope IDs found"
+  event="$pmu/c$target-residency/"
+  output=$(LC_ALL=C perf stat -a "--per-$scope" --no-big-num -e "$event" sleep 20 2>&1) ||
     block_test "perf failed for $event: $output"
   test_print_trc "Package perf log: $output"
-  check_package_perf_counts "$output" "$packages" "$event"
+  check_package_perf_counts "$output" "$ids" "$event"
 }
 
 # Function to check if the server platform can enter the runtime PC2 state
