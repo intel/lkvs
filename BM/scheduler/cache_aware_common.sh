@@ -18,6 +18,7 @@ LLC_IDS=$(for cpu in $(seq 0 $(($(nproc) - 1))); do
     cat /sys/devices/system/cpu/cpu${cpu}/cache/index3/id
 done | sort -un)
 LLC_COUNT=$(echo "$LLC_IDS" | wc -w)
+[ "$LLC_COUNT" -lt 2 ] && skip_test "cache-aware scheduler tests need >= 2 LLCs; detected $LLC_COUNT"
 for _llc_id in $LLC_IDS; do
     eval "LLC_CPUS_${_llc_id}=$(for cpu in $(seq 0 $(($(nproc) - 1))); do
         [ "$(cat /sys/devices/system/cpu/cpu${cpu}/cache/index3/id)" = "$_llc_id" ] && echo $cpu
