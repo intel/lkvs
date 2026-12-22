@@ -52,7 +52,7 @@ If neither is available from your distro, the Makefile will build from the submo
 
 ### Building rasdaemon from the submodule
 
-rasdaemon has switched from autotools to a **meson/ninja** build. Two requirements:
+rasdaemon has switched from autotools to a **meson/ninja** build. Three requirements:
 
 - **Python >= 3.10** — the build runs `ras-mc-ctl` to generate its man page, and
   that tool requires Python 3.10 or newer. If your default `python3` is older
@@ -61,6 +61,11 @@ rasdaemon has switched from autotools to a **meson/ninja** build. Two requiremen
   make rasdaemon PYTHON=/path/to/python3.10
   ```
 - **`meson` and `ninja`** on `PATH`.
+- **sqlite3 development package** :
+  ```
+  apt install libsqlite3-dev    # Debian/Ubuntu
+  yum install sqlite-devel      # RHEL/Fedora
+  ```
 
 Note with legacy meson: meson **< 1.0** (e.g. 0.63.x on EL9) introspects the
 interpreter via `distutils`, which was **removed from Python in 3.12**. So with
