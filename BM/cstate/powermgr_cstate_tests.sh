@@ -1079,60 +1079,75 @@ ccstate_res_offline_online() {
   fi
 }
 
-# Function to check one CPU turbo freqency when other CPUs are in active idle state
+# For an explicitly requested shallow-idle experiment, use the lowest
+# advertised multi-core bin. Do not infer active core counts from Busy%.
+turbo_reference_mhz() {
+  local policy=$1
+  LC_ALL=C awk -v policy="$policy" '
+    $6 == "MHz" && $7 == "max" && $8 == "turbo" {
+      if ($5 !~ /^[0-9]+([.][0-9]+)?$/ || $5 <= 0) exit 1
+      if (policy == "lowest" && ($9 !~ /^[1-9][0-9]*$/ || $10 != "active")) exit 1
+      if (!max || $5 > max) max = $5
+      if (!min || $5 < min) min = $5
+    }
+    END {
+      if (!max || (policy == "lowest" && min == max)) exit 1
+      print (policy == "lowest" ? min : max)
+    }
+  '
+}
+
+# Only POLL and C1E may opt into the experimental reference.
 verify_single_cpu_freq() {
-  local stress_pid=""
-  local cpu_stat=""
-  local max_freq=""
-  local current_freq=""
-  local delta=0
-  local turbo_on=""
-  local cpu_no_turbo_mode="/sys/devices/system/cpu/intel_pstate/no_turbo"
+  local state=${1:-default} policy=highest
+  local stress_pid cpu_stat cpu_stat_debug max_freq current_freq delta turbo_on
+  local cpu_no_turbo_mode="$CPU_SYSFS_PATH/intel_pstate/no_turbo"
 
-  turbo_on=$(cat "$cpu_no_turbo_mode")
+  if [[ $state == POLL || $state == C1E ]]; then
+    policy=${LKVS_SHALLOW_TURBO_POLICY:-highest}
+  fi
+  [[ $policy == highest || $policy == lowest ]] || block_test "Unknown Turbo policy: $policy"
+  read -r turbo_on < "$cpu_no_turbo_mode" || block_test "Cannot read $cpu_no_turbo_mode"
+  [[ $turbo_on == 0 || $turbo_on == 1 ]] || block_test "Invalid no_turbo value"
+  cpu_stat_debug=$(LC_ALL=C turbostat --debug sleep 1 2>&1) ||
+    block_test "Cannot read frequency limits: $cpu_stat_debug"
+  if [[ $turbo_on == 0 ]]; then
+    max_freq=$(turbo_reference_mhz "$policy" <<< "$cpu_stat_debug") ||
+      block_test "Cannot determine $policy Turbo bin: $cpu_stat_debug"
+  else
+    policy=base
+    max_freq=$(awk '/MHz base frequency/ {print $5; exit}' <<< "$cpu_stat_debug")
+  fi
+  [[ $max_freq =~ ^[0-9]+([.][0-9]+)?$ ]] || block_test "Invalid frequency reference"
+  test_print_trc "Idle state=$state policy=$policy reference=$max_freq MHz"
 
-  test_print_trc "Executing stress -c 1 -t 90 & in background"
   taskset -c 0 stress -c 1 -t 90 &
   stress_pid=$!
-
-  cpu_stat_debug=$(turbostat -i 1 sleep 1 2>&1)
-  test_print_trc "Turbostat debug output is:"
-  test_print_trc "$cpu_stat_debug"
-  cpu_stat=$(turbostat -q -i 1 sleep 1 2>&1)
-  test_print_trc "Turbostat output is:"
-  test_print_trc "$cpu_stat"
-
-  if [[ "$turbo_on" -eq 0 ]]; then
-    max_freq=$(echo "$cpu_stat_debug" |
-      grep "MHz max turbo" | tail -n 1 | awk '{print $5}')
-    test_print_trc "Max_freq_turbo_On: $max_freq"
-  else
-    max_freq=$(echo "$cpu_stat_debug" |
-      grep "base frequency" |
-      awk '{print $5}')
-    test_print_trc "Max_freq_turbo_off: $max_freq"
+  sleep 1
+  if ! cpu_stat=$(LC_ALL=C turbostat --quiet --show CPU,Busy%,Bzy_MHz sleep 1 2>&1); then
+    do_cmd "do_kill_pid $stress_pid"
+    block_test "Cannot measure CPU0: $cpu_stat"
   fi
-
-  current_freq=$(echo "$cpu_stat" |
-    awk '{for(k=0;++k<=NF;)a[k]=a[k]?a[k] FS $k:$k} END{for(k=0;k++<NF;)print a[k]}' |
-    grep "Bzy_MHz" | awk -F " " '{print $3}')
+  kill -0 "$stress_pid" 2>/dev/null || block_test "CPU0 workload exited early"
   do_cmd "do_kill_pid $stress_pid"
+  test_print_trc "Turbostat output: $cpu_stat"
+  current_freq=$(LC_ALL=C awk '
+    $1 == "CPU" && $2 == "Busy%" && $3 == "Bzy_MHz" { header = 1 }
+    $1 == "0" {
+      if (!header || $2 !~ /^[0-9]+([.][0-9]+)?$/ || $2 < 95 ||
+          $3 !~ /^[0-9]+([.][0-9]+)?$/ || $3 <= 0) exit 1
+      print $3
+      n++
+    }
+    END { if (n != 1) exit 1 }
+  ' <<< "$cpu_stat") || block_test "Missing, invalid or insufficiently busy CPU0 sample"
   test_print_trc "current freq: $current_freq"
-  test_print_trc "max freq: $max_freq"
 
-  [[ -n "$max_freq" ]] || {
-    echo "$cpu_stat"
-    die "Cannot get the max freq"
-  }
-  [[ -n "$current_freq" ]] || {
-    echo "$cpu_stat"
-    die "Cannot get current freq"
-  }
-  delta=$(awk -v x="$max_freq" -v y="$current_freq" \
+  delta=$(LC_ALL=C awk -v x="$max_freq" -v y="$current_freq" \
     'BEGIN{printf "%.1f\n", x-y}')
   test_print_trc "Delta freq between max_freq and current_freq is:$delta MHz"
 
-  if [[ $(echo "$delta > 100" | bc) -eq 1 ]]; then
+  if LC_ALL=C awk -v delta="$delta" 'BEGIN {exit !(delta > 100)}'; then
     if power_limit_check; then
       test_print_trc "The package and core power limitation is asserted."
       test_print_trc "$current_freq is lower than $max_freq with power limitation assert"
@@ -1233,7 +1248,7 @@ turbo_freq_when_idle() (
   done
   test_print_trc "Verified deeper idle states disabled for $idle_state"
 
-  verify_single_cpu_freq
+  verify_single_cpu_freq "$idle_state"
 )
 
 while getopts :t:H arg; do
