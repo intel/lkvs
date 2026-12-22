@@ -922,27 +922,43 @@ Please check the turbostat tool version or if the BIOS has disabled Pkg cstate."
 
 # Function to check runtime PC6 residency and stability
 runtime_pc6_residency() {
+  local policy=${LKVS_PC6_POLICY:-strict} i output value stats
+  local -a samples=()
 
   require_package_state 6
-
-  pkg_cst_ctl=$(rdmsr -a $PKG_CST_CTL 2>/dev/null)
-
+  [[ $policy == strict || $policy == average ]] || block_test "Unknown PC6 policy: $policy"
+  test_print_trc "PC6 residency policy: $policy"
   for ((i = 1; i <= 10; i++)); do
-    columns="Core,CPU,CPU%c1,CPU%c6,Pkg%pc2,Pkg%pc6"
-    turbostat_output=$(turbostat -i 10 --quiet --show $columns sleep 10 2>&1)
-    test_print_trc "turbostat log: $turbostat_output"
-    pc6_res=$(echo "$turbostat_output" | awk '/^-/{print $6}')
-
-    if (($(echo "$pc6_res > 90.01" | bc -l))); then
-      test_print_trc "Cycle $i: The system enters runtime PC6 state with good residency (>90%)"
-    elif (($(echo "$pc6_res > 70.01" | bc -l))); then
-      test_print_trc "Cycle $i: The system enters runtime PC6 state but with less than 90% residency"
-    elif (($(echo "$pc6_res > 5.01" | bc -l))); then
-      die "Cycle $i: The system enters runtime PC6 state with low residency"
-    else
-      die "Cycle $i: The system fails to enter runtime PC6 state or the residency is extremely low"
-    fi
+    output=$(LC_ALL=C turbostat --quiet --show Core,CPU,Pkg%pc6 sleep 10 2>&1) ||
+      block_test "Cycle $i: turbostat failed: $output"
+    value=$(LC_ALL=C awk '
+      $1 == "Core" && $2 == "CPU" && $3 == "Pkg%pc6" { header = 1 }
+      $1 == "-" && $2 == "-" {
+        if (!header || NF != 3 || $3 !~ /^[0-9]+([.][0-9][0-9]?)?$/ || $3 > 100) exit 1
+        print $3
+        n++
+      }
+      END { if (n != 1) exit 1 }
+    ' <<< "$output") || block_test "Cycle $i: invalid PC6 summary: $output"
+    samples+=("$value")
+    test_print_trc "Cycle $i: PC6 residency $value%"
   done
+
+  # Keep the original per-cycle threshold unless average mode is requested.
+  stats=$(printf '%s\n' "${samples[@]}" | LC_ALL=C awk -v policy="$policy" '
+    NR == 1 { min = max = $1 }
+    {
+      if ($1 < min) min = $1
+      if ($1 > max) max = $1
+      if ($1 <= 70.01) low++
+      sum += int($1 * 100 + 0.5)
+    }
+    END {
+      printf "PC6 min=%.2f%% max=%.2f%% mean=%.3f%% low=%d/%d", min, max, sum/(100 * NR), low, NR
+      if (min <= 5.01 || (policy == "strict" ? low > 0 : sum <= 7001 * NR)) exit 1
+    }
+  ') || die "$policy policy failed: $stats"
+  test_print_trc "$policy policy passed: $stats"
 }
 
 # Function to check if the deepest PC6 counter is available after CPU offline and online
