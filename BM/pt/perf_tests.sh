@@ -479,10 +479,12 @@ miss_frequency_test() {
   sync
   sync
 
-  total_miss=$(perf script --itrace=bps${times} ${param} | grep -c ":")
-  total=$(perf script --itrace=bp ${param} | grep -c ":")
+  # Use branch events only. CBR events can change the output count
+  # without contributing to the requested skip count.
+  total_miss=$(perf script --itrace=bs${times} ${param} | grep -c ":")
+  total=$(perf script --itrace=b ${param} | grep -c ":")
   test_print_trc "total_miss = $total_miss"
-  test_print_trc "toal = $total"
+  test_print_trc "total = $total"
   diff=$((total - total_miss))
   [[ $diff -ne $times ]] && die "-s miss frequency is wrong!"
 }
